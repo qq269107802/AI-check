@@ -45,3 +45,4 @@ MiniMax 的 refresh token 会由 Worker 自动轮换；华为码道的临时 AK/
 - 基础三平台单文件 Worker：[ggzhzc/workbuddy-trae-checkin](https://github.com/ggzhzc/workbuddy-trae-checkin)
 - MiniMax Code 接口参考：[DewellNaa/ai-token-checkin-workers](https://github.com/DewellNaa/ai-token-checkin-workers)、[AIcivilization/dsh-checkin-all](https://github.com/AIcivilization/dsh-checkin-all)
 - 华为码道接口参考：[AIcivilization/dsh-checkin-all](https://github.com/AIcivilization/dsh-checkin-all)
+- 以上都是参考其他GitHub资源，本人不会计算机编程全是AI提交，如果因为侵犯别人知识产权，请联系我。
