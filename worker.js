@@ -1,19 +1,19 @@
 /**
- * Trae + WorkBuddy + Qoder + MiniMax Code + 华为码道 每日签到 —— Cloudflare Worker（单文件）
+ * Trae + WorkBuddy + MiniMax Code + 华为码道 + MobileClaw 每日签到 —— Cloudflare Worker（单文件）
  *
  * 一个 Worker 同时管理五个平台的每日签到：一套部署、一个控制台、一条定时任务。
  * 五个平台各自独立完成登录态维护与签到，账号数据存在同一个 KV 里，
- * 按 trae: / wb: / qoder: 前缀隔离，互不干扰。
+ * 按 trae: / wb: / mm: / hw: / mc: 前缀隔离，互不干扰。
  *
  * 代码结构（四段）：
  *   1. Trae 模块      设备身份、抖音扫码授权、签到与积分查询
  *   2. WorkBuddy 模块 扫码授权、令牌轮换、签到
- *   3. Qoder 模块     设备授权（PKCE）、令牌续期、活动领取（国内版）
+ *   3. MobileClaw     手动导入令牌 / 每日签到领 Token
  *   4. MiniMax Code   OAuth 设备码授权、令牌轮换、400 积分签到
  *   5. 华为码道       浏览器授权 AK/SK、SDK 签名、积分签到
  *   6. 外壳           绑定适配 + 路由分发 + 控制台页面
  *
- * 环境绑定（五个平台共用一个 KV，按 trae: / wb: / qoder: / mm: / hw: 前缀隔离）：
+ * 环境绑定（五个平台共用一个 KV，按 trae: / wb: / mm: / hw: / mc: 前缀隔离）：
  *
  *   KV 绑定    KV            （一个命名空间即可）
  *   Secret     MASTER_KEY    32 字节随机值的 base64，五个平台共用
@@ -23,22 +23,22 @@
  * 只认这几个名字，不需要按平台拆成多份绑定。
  *
  * 路由：
- *   /                     控制台（Trae / WorkBuddy / Qoder 三个标签页）
+ *   /                     控制台（五个平台的标签页）
  *   /cron                 定时入口，五个平台依次签到
  *   /api/ping             密码校验
  *   /api/run-all          五个平台一起签
  *   /trae/api/*           Trae 的管理接口
  *   /wb/api/*             WorkBuddy 的管理接口
- *   /qoder/api/*          Qoder 的管理接口
+ *   /mc/api/*             MobileClaw 的管理接口
  *   /mm/api/*             MiniMax Code 的管理接口
  *   /hw/api/*             华为码道的管理接口
  *   /oauth/callback       Trae 扫码回调（授权链接里写死这个路径，必须在根）
  *
  * Cron 配置（Cloudflare 的 cron 走 UTC，比北京时间慢 8 小时）：
  *   北京 08:10 = UTC 00:10    crons = ["10 0 * * *"]
- *   北京 10:20 = UTC 02:20    crons = ["20 2 * * *"]   ← 给 Qoder 补的一轮
- * 第一轮把五个平台各跑一遍；Qoder 的活动每天 10:00 后才下发，
- * 所以第二轮专门兜它，前两个平台当天已签会自动跳过。
+ *   北京 10:20 = UTC 02:20    crons = ["20 2 * * *"]   ← 下午补的一轮
+ * 第一轮把五个平台各跑一遍，第二轮下午再兜一次，防止漏签；
+ * 当天已签的平台会自动跳过。
  * 签到本身是幂等的（今天签过就跳过），想多兜几次只是在数组里多加一条时间。
  */
 
@@ -2042,79 +2042,87 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled };
 
 
 /* ================================================================== */
-/* 模块三：Qoder —— 设备授权登录 / 活动领取式签到 */
+/* 模块三：MobileClaw —— 短信登录 / 令牌续期 / 每日签到领 Token         */
 /* ================================================================== */
 
-const Qoder = (() => {
-/* 只做国内版：qoder.com.cn，授权页与接口同构，
-   差别只在域名、client_id、redirect_uri 和接口语言。 */
-const REGION = {
-  key: 'cn',
-  name: '国内版',
-  web: 'https://qoder.com.cn',
-  api: 'https://openapi.qoder.com.cn',
-  clientId: '',
-  redirectUri: '',
-  lang: 'zh-CN',
-};
-
-/** 只做国内版；老记录里残留的 region 字段一律忽略 */
-const regionOf = () => REGION;
-
-const EP = {
-  devicePage: '/device/selectAccounts',
-  poll: '/api/v1/deviceToken/poll',
-  refresh: '/api/v1/deviceToken/refresh',
-  campaigns: '/sash/api/v1/me/campaigns',
-};
-
-const CLIENT_TYPE = '10';
-const UA = 'Qoder';
-const LOGIN_TTL = 900;      // 授权会话 15 分钟
-const COOLDOWN_MIN = 30;    // 撞 429 后冷却多久
-
-/* ------------------------------------------------------------------ */
-/* 编码工具                                                            */
-/* ------------------------------------------------------------------ */
-
+/**
+ * 移动云 MobileClaw 每日签到（私有接口，非官方实现）。
+ * 登录在控制台完成：输手机号 → 收短信验证码 → 登录，Worker 用官方 RSA 公钥
+ * 加密手机号/验证码，调官方 /auth/captcha + /auth/login 换取 access token，
+ * refresh token 与设备身份一起加密保存在 KV。之后每天自动签到，令牌过期
+ * 自动用 refresh token 续期，无需再次登录。
+ *
+ * 官方接口（域名 zhenze-huhehaote.cmecloud.cn）：
+ *   POST /desktop/manager/auth/captcha     发送短信验证码
+ *   POST /desktop/manager/auth/login       短信验证登录
+ *   POST /desktop/manager/auth/refresh     令牌续期（Bearer=refresh token）
+ *   GET  /desktop/manager/user-subjects     取 userId
+ *   POST /desktop/manager/token-welfare/status  {activityCodes:["1003"]}
+ *   POST /desktop/manager/token-welfare/claim   {activityCode:"1003"}
+ * 请求头：authorization: Bearer <token>；service-version: 2.6.1；
+ *         user-agent: 官方客户端 UA；content-type: application/json
+ * 业务码 C404003 / C403001 / C401003 → 未注册 / 未实名 / 审核中。
+ *
+ * 注意：WebCrypto 不支持 RSAES-PKCS1-v1_5 加密（只支持 OAEP），而官方登录
+ * 用的正是 PKCS1 v1.5。这里用原生 BigInt 做模幂实现同样的填充与加密。
+ */
+const MobileClaw = (() => {
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+const ORIGIN = 'https://zhenze-huhehaote.cmecloud.cn';
+const MANAGER = ORIGIN + '/desktop/manager';
+const SERVICE_VERSION = '2.6.1';
+const APP_VERSION = '1.9.8';
+const MGMT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) MobileClaw/1.9.8 Chrome/136.0.7103.177 Electron/36.9.5 Safari/537.36';
+const DAILY_SIGN_IN = '1003';
+const WELFARE_ERRORS = {
+  C404003: '当前用户未注册，请前往移动云完成注册后再领取',
+  C403001: '当前用户未完成实名认证，请前往实名认证后再领取',
+  C401003: '实名认证审核中，审核通过后即可领取',
+};
+const INDEX_KEY = 'index:accounts';
+const acctKey = (id) => `acct:${id}`;
+const loginKey = (nonce) => `login:${nonce}`;
+const LOGIN_TTL = 900;
+
+/* 官方 RSA 公钥（SPKI DER 的 base64），用于加密手机号/密码 */
+const PUB_DER_B64 = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuq7b8g1uhnRitWzqgx4P'
+  + 'suXsDpJqg17imlz7vToQIAziX9IcclWE0sGXiQzsCTKHr4zFASc6GIQsJgjph9n7'
+  + 'jBzChmBul2+KhIbXzxzOC/ohUZWXq7k1OC+Kj3jD8V6LXwi3WE0+lU5q8AJ3FDGX'
+  + 'X4L7ibvohuic/FfeDBgJ6BaGCr7AnzxCj7BjU/5di1ThhSZoxVR0C16Yerk5bwo5'
+  + 'odmHKiu5jgjaT67oJTjLFnb7MXiMKB+8lNT016bcmOcE7BGCxcUSQANcJUPftVdu'
+  + 'cdlk5qN4D0Z1rcxb+s69O+wcprFkl0iAtE+vv8sFX/B0iIzpB9Mak+kC+sbjuYuX'
+  + 'AwIDAQAB';
+
 function b64encode(buf) {
-  const b = new Uint8Array(buf);
   let s = '';
-  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  for (const b of new Uint8Array(buf)) s += String.fromCharCode(b);
   return btoa(s);
 }
-
 function b64decode(str) {
-  const bin = atob(String(str));
+  const bin = atob(String(str).replace(/\s+/g, ''));
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
-
-function b64urlEncode(buf) {
-  return b64encode(buf).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function b64urlDecode(str) {
-  const s = String(str).replace(/-/g, '+').replace(/_/g, '/');
-  return b64decode(s + '='.repeat((4 - (s.length % 4)) % 4));
-}
-
 function randomId(bytes = 12) {
-  return b64urlEncode(crypto.getRandomValues(new Uint8Array(bytes)));
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(bytes))))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
-
 function randomHex(bytes = 16) {
   const b = crypto.getRandomValues(new Uint8Array(bytes));
   let s = '';
-  for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, '0');
+  for (const x of b) s += x.toString(16).padStart(2, '0');
   return s;
 }
-
-function timingSafeEqual(a, b) {
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+function safeEqual(a, b) {
   const x = enc.encode(String(a ?? ''));
   const y = enc.encode(String(b ?? ''));
   if (x.length !== y.length) return false;
@@ -2122,44 +2130,107 @@ function timingSafeEqual(a, b) {
   for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
   return diff === 0;
 }
-
-/* 令牌若是 JWT，载荷里可能带昵称；只当备注用，不校验签名 */
-function jwtClaims(tok) {
-  const parts = String(tok || '').split('.');
-  if (parts.length < 3) return {};
-  try {
-    return JSON.parse(dec.decode(b64urlDecode(parts[1]))) || {};
-  } catch {
-    return {};
-  }
+function requireAdmin(request, env) {
+  const url = new URL(request.url);
+  const given =
+    request.headers.get('X-Admin-Token') ||
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
+    url.searchParams.get('token');
+  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
+  if (!safeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
+  return { ok: true };
+}
+async function readBody(request) {
+  try { return await request.json(); } catch { return {}; }
 }
 
-/* ------------------------------------------------------------------ */
-/* 加密：AES-256-GCM + 每条记录随机 salt，密钥由主密钥 HKDF 派生        */
-/* ------------------------------------------------------------------ */
-
-async function deriveKey(env, salt) {
-  const raw = env.QODER_MASTER_KEY;
-  if (!raw) throw new Error('缺少 MASTER_KEY');
-
-  let master;
-  try {
-    master = b64decode(raw.trim());
-  } catch {
-    throw new Error('MASTER_KEY 不是合法 base64');
+/* -------------------- RSA PKCS#1 v1.5 加密（BigInt 模幂） -------------------- */
+function parsePubKey(der) {
+  const ints = [];
+  for (let i = 0; i < der.length - 1; i++) {
+    if (der[i] === 0x02) {
+      let j = i + 1, len = der[j];
+      if (len & 0x80) {
+        const k = len & 0x7f; len = 0;
+        for (let m = 0; m < k; m++) len = len * 256 + der[j + 1 + m];
+        j += k;
+      }
+      const start = j + 1;
+      let v = der.slice(start, start + len);
+      if (v[0] === 0) v = v.slice(1);
+      ints.push(v);
+      i = start + len - 1;
+    }
   }
-  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
+  if (ints.length < 2) throw new Error('解析 RSA 公钥失败');
+  return { n: ints[0], e: ints[1] };
+}
+const RSA_PUB = parsePubKey(b64decode(PUB_DER_B64));
+const RSA_N = BigInt('0x' + Array.from(RSA_PUB.n, (b) => b.toString(16).padStart(2, '0')).join(''));
+const RSA_E = BigInt('0x' + Array.from(RSA_PUB.e, (b) => b.toString(16).padStart(2, '0')).join(''));
+const RSA_K = RSA_PUB.n.length;
 
+function rsaEncrypt(text) {
+  const M = enc.encode(String(text));
+  if (M.length > RSA_K - 11) throw new Error('待加密内容过长');
+  const psLen = RSA_K - M.length - 3;
+  const em = new Uint8Array(RSA_K);
+  em[0] = 0; em[1] = 2;
+  const ps = crypto.getRandomValues(new Uint8Array(psLen));
+  for (let i = 0; i < psLen; i++) em[2 + i] = ps[i] === 0 ? 1 : ps[i];
+  em[2 + psLen] = 0;
+  em.set(M, 3 + psLen);
+  let m = BigInt('0x' + Array.from(em, (b) => b.toString(16).padStart(2, '0')).join(''));
+  let c = 1n, base = m % RSA_N, exp = RSA_E;
+  while (exp > 0n) {
+    if (exp & 1n) c = (c * base) % RSA_N;
+    base = (base * base) % RSA_N;
+    exp >>= 1n;
+  }
+  const out = new Uint8Array(RSA_K);
+  let x = c;
+  for (let i = RSA_K - 1; i >= 0; i--) { out[i] = Number(x & 0xffn); x >>= 8n; }
+  return b64encode(out);
+}
+
+/* -------------------- 设备身份 -------------------- */
+function makeDevice() {
+  const mac = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
+  return {
+    deviceId: randomHex(16),
+    hostname: 'DESKTOP-' + randomHex(6).toUpperCase(),
+    mac,
+    clientVersion: APP_VERSION,
+    os: '10.0.19045',
+  };
+}
+function authHeaders(token) {
+  const h = {
+    'content-type': 'application/json',
+    accept: '*/*',
+    'service-version': SERVICE_VERSION,
+    'user-agent': MGMT_UA,
+  };
+  if (token) h.authorization = 'Bearer ' + token;
+  return h;
+}
+
+/* -------------------- 加密存储 -------------------- */
+async function deriveKey(env, salt) {
+  const raw = env.MC_MASTER_KEY;
+  if (!raw) throw new Error('缺少 MASTER_KEY');
+  let master;
+  try { master = b64decode(raw.trim()); } catch { throw new Error('MASTER_KEY 不是合法 base64'); }
+  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
   const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('qoder-signin/v1/account') },
+    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('mobileclaw/v1/account') },
     base,
     { name: 'AES-GCM', length: 256 },
     false,
     ['encrypt', 'decrypt']
   );
 }
-
 async function sealRecord(env, obj) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -2167,7 +2238,6 @@ async function sealRecord(env, obj) {
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj)));
   return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
 }
-
 async function openRecord(env, text) {
   const box = JSON.parse(text);
   if (box.v !== 1) throw new Error('不认识的记录版本');
@@ -2175,542 +2245,291 @@ async function openRecord(env, text) {
   const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(box.i) }, key, b64decode(box.d));
   return JSON.parse(dec.decode(pt));
 }
-
-/* ------------------------------------------------------------------ */
-/* KV 读写                                                             */
-/* ------------------------------------------------------------------ */
-
-const acctKey = (id) => `acct:${id}`;
-const INDEX_KEY = 'index:accounts';
-const loginKey = (nonce) => `login:${nonce}`;
-
 async function listAccounts(env) {
-  const raw = await env.QODER_KV.get(INDEX_KEY);
+  const raw = await env.MC_KV.get(INDEX_KEY);
   return raw ? JSON.parse(raw) : [];
 }
-
 async function saveIndex(env, list) {
-  await env.QODER_KV.put(INDEX_KEY, JSON.stringify(list));
+  await env.MC_KV.put(INDEX_KEY, JSON.stringify(list));
 }
-
 async function getAccount(env, id) {
-  const raw = await env.QODER_KV.get(acctKey(id));
-  if (!raw) return null;
-  return openRecord(env, raw);
+  const raw = await env.MC_KV.get(acctKey(id));
+  return raw ? openRecord(env, raw) : null;
 }
-
 async function putAccount(env, acct) {
-  await env.QODER_KV.put(acctKey(acct.id), await sealRecord(env, acct));
+  await env.MC_KV.put(acctKey(acct.id), await sealRecord(env, acct));
 }
-
 const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
+const bjNow = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().replace('Z', ' +08:00');
 
-/* ------------------------------------------------------------------ */
-/* 与 Qoder 服务端交互                                                  */
-/* ------------------------------------------------------------------ */
-
-async function qoderFetch(region, path, { method = 'GET', headers = {}, body, timeout = 20000 } = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeout);
-  try {
-    const res = await fetch(region.api + path, {
-      method,
-      headers: {
-        accept: 'application/json',
-        'accept-language': region.lang,
-        'user-agent': UA,
-        ...headers,
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-    const text = await res.text();
-    let json = {};
-    try {
-      json = text ? JSON.parse(text) : {};
-    } catch {
-      json = {};
-    }
-    return { status: res.status, json, text };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** 拿到令牌后的请求头 */
-function authHeaders(at, region, extra) {
-  const h = {
-    authorization: 'Bearer ' + at,
-    'cosy-clienttype': CLIENT_TYPE,
-    'user-agent': UA,
-    accept: 'application/json',
-    'accept-language': region.lang,
-  };
-  return extra ? Object.assign(h, extra) : h;
-}
-
-/* 客户端伪装：活动列表会按「请求来自哪个客户端版本 / 哪台设备」决定下发哪些活动。
-   缺设备身份时服务端会静默退化成只给营销卡（VIEW_DETAILS），拿不到「每天领 credits」那条。 */
-// 客户端自报的版本号。服务端会按它决定下发哪些活动——版本太旧时只推营销活动、不给每日签到。
-// 实测客户端 0.4.8 能看到「每天领 100 Credits」，而 0.2.5 拿不到，所以这里跟客户端保持一致。
-const CLIENT_VERSION = '0.4.8';
-const MACHINE_OS = 'x86_64_win32';
-const MACHINE_HOSTNAME = 'DESKTOP';
-
-/**
- * 「设备通行证」= 本机 UMID 组件输出的三件套。
- *
- * 这三者必须**互相配对**：给 token 配一个别的 type，服务端会当成伪造，退化成只发营销卡。
- * 实测对照（同一个真实账号）：
- *   token + 真实 code/type → 2 条（含 CLAIM_BENEFIT/CLAIMABLE）
- *   token + type="3"       → 1 条（只有营销卡）
- *   只给 token、不给 code/type → 1 条
- * 所以三个必须齐全，缺一个就整套不发——发半套不但没用，还会让人误以为已配置。
- */
-async function riskHeaders(acct, env, overrides) {
-  const h = {
-    'cosy-version': (overrides && overrides.version) || CLIENT_VERSION,
-    'cosy-machineos': MACHINE_OS,
-    'cosy-machinehostname': MACHINE_HOSTNAME,
-  };
-  const mid = String(acct?.machineId || '').trim();
-  if (mid) h['cosy-machineid'] = mid;
-  return h;
-}
-
-async function sha256b64url(str) {
-  const d = await crypto.subtle.digest('SHA-256', enc.encode(str));
-  return b64urlEncode(new Uint8Array(d));
-}
-
-/**
- * 设备授权：生成 PKCE 校验串与随机 nonce，返回官网授权页地址。
- * 这一页必须由用户自己确认，Worker 只负责轮询拿令牌，不需要任何回调地址。
- */
-async function handleLoginStart(request, env) {
-  const body = await readBody(request);
-  const region = REGION;
-
-  const verifier = randomId(32);
-  const challenge = await sha256b64url(verifier);
-  const nonce = randomHex(16);
-  const machineId = crypto.randomUUID();
-
-  // 参数顺序照抄官网：client_id 在前、redirect_uri 在后，少一个服务端会拒绝
-  const pairs = [
-    ['challenge', challenge],
-    ['challenge_method', 'S256'],
-  ];
-  if (region.clientId) pairs.push(['client_id', region.clientId]);
-  pairs.push(['machine_id', machineId], ['nonce', nonce]);
-  if (region.redirectUri) pairs.push(['redirect_uri', region.redirectUri]);
-
-  const authUrl = region.web + EP.devicePage + '?' + pairs
-    .map(([k, v]) => k + '=' + encodeURIComponent(v))
-    .join('&');
-
-  await env.QODER_KV.put(
-    loginKey(nonce),
-    await sealRecord(env, { verifier, machineId, region: region.key, at: Date.now() }),
-    { expirationTtl: LOGIN_TTL }
-  );
-  return json({ ok: true, nonce, region: region.key, regionName: region.name, authUrl });
-}
-
-/** 轮询授权结果：202 / 404 表示还没确认，拿到 token 就落库 */
-async function handleLoginPoll(request, env) {
-  const url = new URL(request.url);
-  const nonce = String(url.searchParams.get('nonce') ?? '').trim();
-  if (!nonce) return json({ error: '缺少 nonce' }, 400);
-
-  const raw = await env.QODER_KV.get(loginKey(nonce));
-  if (!raw) return json({ error: '授权会话已过期，请重新点「添加账号」' }, 400);
-
-  let sess;
-  try {
-    sess = await openRecord(env, raw);
-  } catch {
-    return json({ error: '授权会话损坏，请重新点「添加账号」' }, 400);
-  }
-
-  const region = regionOf(sess.region);
-
-  const q =
-    '?nonce=' +
-    encodeURIComponent(nonce) +
-    '&verifier=' +
-    encodeURIComponent(sess.verifier) +
-    '&challenge_method=S256';
-  const r = await qoderFetch(region, EP.poll + q, {
-    headers: { 'Cosy-Version': '1.0.1', 'Cosy-ClientType': '5', 'user-agent': 'qoder-local-proxy' },
+/* -------------------- 官方接口 -------------------- */
+async function mcFetch(path, { method = 'POST', body, token, timeout = 20000 } = {}) {
+  const res = await fetch(MANAGER + path, {
+    method,
+    headers: authHeaders(token),
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeout),
   });
-
-  if (r.status === 202 || r.status === 404) return json({ status: 'pending' });
-  if (r.status >= 400) {
-    const msg = r.json.errorMessage || r.json.message || r.json.msg || '';
-    return json({ error: '授权轮询失败（HTTP ' + r.status + '）' + msg }, 502);
+  if (res.status === 401) throw Object.assign(new Error('令牌无效或已过期（401）'), { dead: true });
+  if (!res.ok) {
+    let code = '';
+    try { const p = await res.clone().json(); code = p && p.errorCode ? ' (' + p.errorCode + ')' : ''; } catch {}
+    throw new Error('接口 HTTP ' + res.status + code);
   }
-
-  const data = r.json && typeof r.json.data === 'object' && r.json.data ? r.json.data : r.json;
-  const token = String(data.token || data.access_token || data.device_token || '').trim();
-  if (!token) {
-    const code = r.json?.code;
-    if (code != null && code !== 0 && code !== '0') {
-      const msg = r.json.errorMessage || r.json.msg || r.json.message || '';
-      return json({ error: '授权失败（code=' + code + '）' + msg }, 502);
-    }
-    return json({ status: 'pending' });
+  const text = await res.text();
+  if (!text.trim()) return null;
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error('返回非 JSON'); }
+  if (data && data.success === false) {
+    const known = WELFARE_ERRORS[data.code];
+    throw Object.assign(new Error(known || ('上游拒绝：' + (data.code || '未知错误'))), { ineligible: !!known });
   }
-
-  const acct = await persistAccount(env, {
-    accessToken: token,
-    refreshToken: String(data.refresh_token || data.refreshToken || '').trim(),
-    userId: String(data.user_id || data.userId || '').trim(),
-    email: String(data.email || data.user_email || '').trim(),
-    machineId: sess.machineId,
-    region: region.key,
-  });
-  await env.QODER_KV.delete(loginKey(nonce));
-  return json({ status: 'ok', id: acct.id, label: acct.label, region: region.key });
+  return data;
 }
 
-/** 把一条令牌落成账号记录（加密存 KV + 更新索引） */
-async function persistAccount(env, { accessToken, refreshToken, userId, email, machineId, via }) {
-  const id = randomId(9);
-  const reg = REGION;
-  const claims = jwtClaims(accessToken);
-  const fallback = (reg.key === 'global' ? 'Qoder-Intl-' : 'Qoder-') + (userId ? userId.slice(-4) : id.slice(0, 4));
-  const name =
-    String(claims.nickname || claims.name || claims.email || email || '').trim().slice(0, 40) || fallback;
-
-  const acct = {
-    id,
-    label: name,
-    region: reg.key,
-    accessToken: String(accessToken || ''),
-    refreshToken: String(refreshToken || ''),
-    userId: String(userId || ''),
-    machineId: String(machineId || ''),
-    createdAt: Date.now(),
-    lastState: 'new',
-    lastMsg: '授权完成，尚未运行',
-    totalCredit: 0,
-    totalSigned: 0,
-    cooldownUntil: 0,
-    via: String(via || ''),
+function outcomeOf(payload) {
+  const list = Array.isArray(payload && payload.data) ? payload.data : [];
+  if (list.some((x) => x && x.claimStatus === 'CLAIMED')) return { outcome: 'done' };
+  const row = list[0] && typeof list[0] === 'object' ? list[0] : {};
+  const credit = Number(row.receivedTokenAmount);
+  const streak = Number(row.consecutiveDays);
+  return {
+    outcome: 'claimed',
+    credit: Number.isFinite(credit) && credit > 0 ? credit : 0,
+    streak: Number.isFinite(streak) && streak > 0 ? streak : 0,
+    message: typeof row.activityName === 'string' && row.activityName ? row.activityName : '',
   };
+}
 
-  // 绝不从环境变量或任何别处继承设备身份——否则删掉账号重新添加时会莫名其妙变成「已绑定」，
-  // 你也没法确认这个账号到底有没有真的绑过。
+/* -------------------- 令牌续期 -------------------- */
+async function refreshAccount(env, acct) {
+  if (!acct.refreshToken) throw new Error('没有 refresh token，请重新短信登录');
+  const body = { ...(acct.device || makeDevice()) };
+  const data = await mcFetch('/auth/refresh', { body, token: acct.refreshToken });
+  if (!data || !data.accessToken) throw new Error('续期未返回 accessToken');
+  acct.accessToken = data.accessToken;
+  acct.refreshToken = data.refreshToken || acct.refreshToken;
+  const exp = Date.parse(data.expiresAt);
+  acct.expiresAt = Number.isFinite(exp) ? exp : (Date.now() + 2 * 3600e3);
+  acct.tokenRefreshedAt = Date.now();
   await putAccount(env, acct);
-
-  const list = await listAccounts(env);
-  list.push({ id, label: acct.label, createdAt: acct.createdAt });
-  await saveIndex(env, list);
   return acct;
 }
-
-/** refreshToken 会轮换，换到的新令牌必须立刻回写 */
-async function refreshAccount(acct) {
-  const rt = String(acct.refreshToken || '').trim();
-  if (!rt) {
-    const e = new Error('账号缺少 refreshToken，无法续期，请删掉后重新添加');
-    e.fatal = true;
-    throw e;
-  }
-  const region = regionOf(acct.region);
-  const r = await qoderFetch(region, EP.refresh, {
-    method: 'POST',
-    headers: { 'user-agent': 'qoder-local-proxy', 'content-type': 'application/json' },
-    body: { refresh_token: rt },
-  });
-  if (r.status === 401 || r.status === 403) {
-    const e = new Error('refreshToken 已失效，请删掉后重新添加');
-    e.fatal = true;
-    throw e;
-  }
-  if (r.status >= 400) throw new Error('令牌续期失败（HTTP ' + r.status + '）');
-
-  const d = r.json && typeof r.json.data === 'object' && r.json.data ? r.json.data : r.json;
-  const token = String(d.device_token || d.deviceToken || d.token || d.access_token || '').trim();
-  if (!token) throw new Error('续期响应里没有新的 access token');
-
-  acct.accessToken = token;
-  const nr = String(d.refresh_token || d.refreshToken || '').trim();
-  if (nr) acct.refreshToken = nr;
-  acct.tokenRefreshedAt = Date.now();
-  return token;
+async function ensureToken(env, acct) {
+  const fresh = acct.accessToken && Number(acct.expiresAt || 0) - 60000 > Date.now();
+  if (fresh) return acct;
+  return refreshAccount(env, acct);
 }
 
-async function fetchCampaigns(at, acct, env, { risk = true, force = true, version } = {}) {
-  const region = regionOf(acct.region);
-  const url = EP.campaigns + (force ? '?forceRefresh=true' : '');
-  // 三件套齐全才发；拿不到就退回「普通请求」——服务端此时只会给营销卡
-  const extra = risk ? await riskHeaders(acct, env, { version }) : null;
-  return qoderFetch(region, url, { headers: authHeaders(at, region, extra) });
-}
-
-async function claimCampaign(at, campaignId, acct, env) {
-  const region = regionOf(acct.region);
-  const headers = Object.assign(
-    { 'content-type': 'application/json', origin: region.api },
-    await riskHeaders(acct, env)
-  );
-  return qoderFetch(region, EP.campaigns + '/' + encodeURIComponent(campaignId) + '/claim', {
-    method: 'POST',
-    headers: authHeaders(at, region, headers),
-    body: {},
-  });
-}
-
-/** 活动列表有的版本包在 data 里，有的直接在顶层 */
-function campaignRows(payload) {
-  const rows = payload?.campaigns ?? payload?.data?.campaigns;
-  return Array.isArray(rows) ? rows : [];
-}
-
-/**
- * 活动的「可领状态」在不同版本里枚举值不完全一样，别只认一个 CLAIMABLE。
- * 国内版常见 CLAIM_BENEFIT / CLAIMABLE，也见过 VIEW_DETAILS / CLAIMED。
- */
-const isClaimable = (s) => /^(CLAIMABLE|UNCLAIMED|UN_CLAIMED|AVAILABLE|PENDING_CLAIM)$/i.test(String(s || ''));
-const isClaimedStatus = (s) => /^(CLAIMED|ALREADY_CLAIMED|RECEIVED|GRANTED|DONE)$/i.test(String(s || ''));
-
-/**
- * 领取优先级：先领明确的「权益下发」，再领「查看详情」类任务，最后才是其它类型。
- * 类型不认识也照样尝试：服务端的枚举会变，硬编码白名单反而容易漏。
- */
-const ACTION_PRIORITY = ['CLAIM_BENEFIT', 'VIEW_DETAILS', 'DAILY_CHECKIN', 'SIGN_IN'];
-const actionRank = (t) => {
-  const i = ACTION_PRIORITY.indexOf(String(t || ''));
-  return i < 0 ? ACTION_PRIORITY.length : i;
-};
-
-/** 一行活动压成一句话，用于诊断 */
-function describeRow(row) {
-  const type = String(row?.actionType ?? '空');
-  const st = String(row?.claimStatus ?? '空');
-  const title = String(row?.title || row?.name || row?.campaignName || row?.displayName || '').trim();
-  const amt = Number(
-    row?.benefit?.amount ?? row?.reward?.amount ?? row?.credits ?? row?.creditAmount ?? 0
-  ) || 0;
-  return type + ' / ' + st + (title ? '「' + title.slice(0, 12) + '」' : '') + (amt ? ' +' + amt : '');
-}
-
-/**
- * 把「为什么没领到」说清楚：一共几条、都是些什么活动。
- * 出问题时用户看到的就是这句话，不用去翻日志。
- */
-function digestCampaigns(payload) {
-  const rows = campaignRows(payload);
-  if (!rows.length) {
-    const keys = payload && typeof payload === 'object' ? Object.keys(payload).slice(0, 6).join('/') : '非对象';
-    const dataKeys = payload?.data && typeof payload.data === 'object'
-      ? Object.keys(payload.data).slice(0, 6).join('/')
-      : '';
-    return '返回 0 条活动，顶层字段 ' + (keys || '空') + (dataKeys ? '，data 字段 ' + dataKeys : '');
-  }
-  const parts = [];
-  for (const row of rows) {
-    const k = describeRow(row);
-    if (!parts.includes(k)) parts.push(k);
-  }
-  const text = '返回 ' + rows.length + ' 条：' + parts.slice(0, 4).join('，');
-  return text.length > 150 ? text.slice(0, 148) + '…' : text;
-}
-
-/** 北京时间的小时数 */
-const bjHour = (ms = Date.now()) => new Date(ms + 8 * 3600e3).getUTCHours();
-
-/* ------------------------------------------------------------------ */
-/* 单个账号的完整签到流程                                               */
-/* ------------------------------------------------------------------ */
-
+/* -------------------- 签到 -------------------- */
 async function signinOne(env, acct, { force = false } = {}) {
   const now = Date.now();
   const today = bjDay(now);
-
-  // 只有「我们真的领到了」才允许当天跳过后续轮次；
-  // already（活动本来就是 CLAIMED）不算，因为官方可能在 10:00 后才补发新活动，得让它再查一次。
-  if (!force && acct.lastOkDate === today && acct.lastState === 'checked') {
-    return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
-  }
-  if (!force && Number(acct.cooldownUntil || 0) > now) {
-    return { id: acct.id, label: acct.label, state: 'skipped', msg: '限流冷却中' };
-  }
-
-  let at = String(acct.accessToken || '');
-  let list;
+  const base = { id: acct.id, label: acct.label };
+  if (!force && acct.lastOkDate === today) return { ...base, state: 'skipped', msg: '今日已完成' };
   try {
-    if (!at) at = await refreshAccount(acct);
-    list = await fetchCampaigns(at, acct, env);
-    if ((list.status === 401 || list.status === 403) && acct.refreshToken) {
-      at = await refreshAccount(acct);
-      list = await fetchCampaigns(at, acct, env);
-    }
+    await ensureToken(env, acct);
   } catch (e) {
-    acct.lastState = e.fatal ? 'token_dead' : 'error';
-    acct.lastMsg = e.message;
-    acct.lastRun = now;
-    await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: acct.lastState, msg: e.message };
-  }
-
-  // 用局部变量判断这次的结果，别沿用上一次运行留下的 lastState
-  let failed = '';
-  if (list.status === 429) {
-    acct.cooldownUntil = now + COOLDOWN_MIN * 60000;
-    failed = 'error';
-    acct.lastMsg = '请求过于频繁（HTTP 429），' + COOLDOWN_MIN + ' 分钟后重试';
-  } else if (list.status === 401 || list.status === 403) {
-    failed = 'token_dead';
-    acct.lastMsg = '凭证已失效，请删掉这个账号重新添加';
-  } else if (list.status !== 200) {
-    failed = 'error';
-    acct.lastMsg = '活动列表返回 HTTP ' + list.status;
-  }
-
-  if (failed) {
-    acct.lastState = failed;
-    acct.lastRun = now;
-    await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: failed, msg: acct.lastMsg };
-  }
-
-  const rows = campaignRows(list.json);
-  // 不按 actionType 硬过滤：只认 CLAIM_BENEFIT 会把其它类型整排跳过，连「已领」都判不出来。
-  const claimed = rows.some((row) => row && isClaimedStatus(row.claimStatus));
-  const target = rows
-    .filter((row) => row && isClaimable(row.claimStatus))
-    .sort((a, b) => actionRank(a.actionType) - actionRank(b.actionType))[0] || null;
-
-  acct.lastRun = now;
-
-  if (!target) {
-    const digest = digestCampaigns(list.json);
-    // 绝不把营销卡的 CLAIMED 当成「今天已签」，否则会显示已签、实际一个 credits 都没拿到。
-    const hasBenefitRow = rows.some((row) => /CLAIM_BENEFIT/i.test(String(row?.actionType || '')));
-
-    if (claimed) {
-      // 「营销卡已领」不等于「签到领到了」。列表里连 CLAIM_BENEFIT 都没有时不能写成已签，
-      // 否则顶栏显示「今日已签」，实际一分没到。
-      if (hasBenefitRow) {
-        acct.lastState = 'already';
-        acct.lastOkDate = today;
-        acct.lastMsg = '今日已领取（活动状态已是 CLAIMED）';
-      } else {
-        acct.lastState = 'wait';
-        acct.lastMsg = '今日没有签到活动，只有营销活动 · ' + digest;
-      }
-    } else {
-      // 接口给了数据但没有可领项
-      acct.lastState = 'wait';
-      acct.lastMsg = '没有可领取的活动 · ' + digest;
-    }
-    await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
-  }
-
-  const campaignId = String(target.campaignId || target.campaignKey || target.key || target.id || '').trim();
-  if (!campaignId) {
-    acct.lastState = 'error';
-    acct.lastMsg = '活动数据里没有 campaignId，无法领取';
-    await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
-  }
-
-  let claim;
-  try {
-    claim = await claimCampaign(at, campaignId, acct, env);
-  } catch (e) {
-    acct.lastState = 'error';
-    acct.lastMsg = '领取请求异常：' + e.message;
-    await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
-  }
-
-  const body = claim.json || {};
-  const already = claim.status === 409 || body.result === 'ALREADY_CLAIMED' || body.replayed === true;
-
-  if (already) {
-    acct.lastState = 'already';
-    acct.lastOkDate = today;
-    acct.lastMsg = '今日已领取';
-  } else if (claim.status === 200 || claim.status === 201) {
-    const pick = (o) => (o && typeof o === 'object' ? o : {});
-    const b1 = pick(body.benefit).amount ?? pick(body.reward).amount ?? body.credits ?? body.creditAmount;
-    const b2 = pick(target.benefit).amount ?? pick(target.reward).amount ?? target.credits ?? target.creditAmount;
-    const amount = Number(b1 ?? b2 ?? 0) || 0;
-    const typeTag = String(target.actionType || '') !== 'CLAIM_BENEFIT'
-      ? '（' + String(target.actionType || '未知类型') + '）'
-      : '';
-    if (body.status && body.status !== 'CLAIMED') {
-      acct.lastState = 'pending';
-      acct.lastMsg = '提交成功但上游未确认（状态 ' + body.status + '）';
-    } else {
-      acct.lastState = 'checked';
-      acct.lastOkDate = today;
-      acct.lastCredit = amount;
-      acct.totalCredit = Number(acct.totalCredit || 0) + amount;
-      acct.totalSigned = Number(acct.totalSigned || 0) + 1;
-      acct.lastMsg = '领取成功 +' + amount + ' credits' + typeTag;
-    }
-  } else if (claim.status === 429) {
-    acct.lastState = 'error';
-    acct.cooldownUntil = now + COOLDOWN_MIN * 60000;
-    acct.lastMsg = '领取被限流（HTTP 429），稍后重试';
-  } else if (claim.status === 401 || claim.status === 403) {
     acct.lastState = 'token_dead';
-    acct.lastMsg = '领取失败，凭证已失效，请重新添加账号';
-  } else {
-    acct.lastState = 'error';
-    const why = [body.message, body.errorMessage, body.msg, body.result, body.code]
-      .find((x) => typeof x === 'string' && x.trim()) || '';
-    acct.lastMsg = '领取失败（HTTP ' + claim.status + '）' + why;
+    acct.lastMsg = '令牌续期失败：' + e.message;
+    acct.lastRun = bjNow(now);
+    await putAccount(env, acct);
+    return { ...base, state: 'token_dead', msg: acct.lastMsg };
   }
-
-  await putAccount(env, acct);
-  return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
+  try {
+    const status = await mcFetch('/token-welfare/status', { body: { activityCodes: [DAILY_SIGN_IN] }, token: acct.accessToken });
+    if (outcomeOf(status).outcome === 'done') {
+      acct.lastOkDate = today;
+      acct.lastState = 'already';
+      acct.lastMsg = '今日已领取';
+      acct.lastRun = bjNow(now);
+      await putAccount(env, acct);
+      return { ...base, state: 'already', msg: '今日已领取' };
+    }
+    const claim = await mcFetch('/token-welfare/claim', { body: { activityCode: DAILY_SIGN_IN }, token: acct.accessToken });
+    const got = outcomeOf(claim);
+    acct.lastOkDate = today;
+    acct.lastRun = bjNow(now);
+    acct.lastState = 'checked';
+    acct.lastCredit = got.credit || null;
+    acct.totalCredit = Number(acct.totalCredit || 0) + (got.credit || 0);
+    acct.streak = got.streak || acct.streak || null;
+    acct.lastMsg = got.credit ? ('签到成功 +' + got.credit + ' Token') : ('签到成功' + (got.message ? ' · ' + got.message : ''));
+    await putAccount(env, acct);
+    return { ...base, state: 'checked', msg: acct.lastMsg, credit: acct.lastCredit };
+  } catch (e) {
+    acct.lastState = e.dead ? 'token_dead' : (e.ineligible ? 'ineligible' : 'error');
+    acct.lastMsg = e.message;
+    acct.lastRun = bjNow(now);
+    await putAccount(env, acct);
+    return { ...base, state: acct.lastState, msg: e.message };
+  }
 }
 
-/* ------------------------------------------------------------------ */
-/* 路由处理                                                            */
-/* ------------------------------------------------------------------ */
+/* -------------------- 管理接口 -------------------- */
+/* 手机号规范化：清掉复制粘贴带进来的空格、横线、全角数字和 +86 前缀 */
+function normPhone(v) {
+  const s = String(v ?? '')
+    .replace(/[\uFF10-\uFF19]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0))
+    .replace(/[^0-9]/g, '');
+  return s.length === 13 && s.startsWith('86') ? s.slice(2) : s;
+}
+
+/* 第一步：发送短信验证码 */
+async function handleLoginStart(request, env) {
+  const body = await readBody(request);
+  const phone = normPhone(body.phone);
+  if (!/^1[3-9][0-9]{9}$/.test(phone)) return json({ error: '请输入有效的 11 位手机号' }, 400);
+  const device = makeDevice();
+  const phoneEnc = rsaEncrypt(phone);
+  await mcFetch('/auth/captcha', { body: { ...device, phoneEnc } });
+  const nonce = randomId(12);
+  await env.MC_KV.put(loginKey(nonce), JSON.stringify({ phone, phoneEnc, device }), { expirationTtl: LOGIN_TTL });
+  return json({ nonce, expiresInSec: LOGIN_TTL });
+}
+
+/* 第二步：提交验证码登录 */
+async function handleLoginVerify(request, env) {
+  const body = await readBody(request);
+  const nonce = String(body.nonce ?? '').trim();
+  const code = String(body.code ?? '').trim();
+  if (!nonce || !/^\d{4,8}$/.test(code)) return json({ error: '请填写短信验证码' }, 400);
+  const raw = await env.MC_KV.get(loginKey(nonce));
+  if (!raw) return json({ error: '登录会话已过期，请重新获取验证码' }, 400);
+  const sess = JSON.parse(raw);
+  let result;
+  try {
+    result = await mcFetch('/auth/login', { body: { ...sess.device, phoneEnc: sess.phoneEnc, captcha: code } });
+  } catch (e) {
+    return json({ error: '登录失败：' + e.message }, 400);
+  }
+  const access = result && (result.accessToken || result.access);
+  const refresh = result && (result.refreshToken || result.refresh);
+  if (!access) return json({ error: '登录未返回 accessToken，请重试' }, 400);
+
+  /* 取 userId，再刷新一次让令牌带上设备信息 */
+  const device = { ...sess.device };
+  try {
+    const subjects = await mcFetch('/user-subjects', { token: access });
+    const list = Array.isArray(subjects) ? subjects : (subjects && subjects.data) || [];
+    if (list.length && list[0] && list[0].userId) device.userId = list[0].userId;
+    const providers = await mcFetch('/subscriptions/getAiProviders', { token: access });
+    const plist = Array.isArray(providers) ? providers : (providers && providers.data) || [];
+    if (plist.length && plist[0] && plist[0].provider) device.aiProvider = plist[0].provider;
+  } catch { /* 取不到账号信息不影响签到 */ }
+
+  let expiresAt = Date.now() + 2 * 3600e3;
+  const ep = Date.parse(result.expiresAt);
+  if (Number.isFinite(ep)) expiresAt = ep;
+  let finalAccess = access, finalRefresh = refresh || '';
+  if (finalRefresh) {
+    try {
+      const fresh = await mcFetch('/auth/refresh', { body: device, token: finalRefresh });
+      if (fresh && fresh.accessToken) {
+        finalAccess = fresh.accessToken;
+        finalRefresh = fresh.refreshToken || finalRefresh;
+        const ep2 = Date.parse(fresh.expiresAt);
+        if (Number.isFinite(ep2)) expiresAt = ep2;
+      }
+    } catch { /* 续期失败就用登录拿到的令牌 */ }
+  }
+
+  const id = randomId(9);
+  const label = String(body.label ?? '').trim().slice(0, 40) || ('MobileClaw-' + id.slice(0, 4));
+  const acct = {
+    id, label,
+    accessToken: finalAccess,
+    refreshToken: finalRefresh,
+    expiresAt,
+    device,
+    lastState: '', lastMsg: '登录成功，可签到', lastRun: null, lastOkDate: null,
+    lastCredit: null, totalCredit: 0, streak: null,
+  };
+  await putAccount(env, acct);
+  await saveIndex(env, [...(await listAccounts(env)).filter((x) => x.id !== id), { id, label }]);
+  await env.MC_KV.delete(loginKey(nonce));
+  return json({ status: 'ok', label });
+}
+
+/* 兼容旧的手动导入 token（万一短信登录不可用） */
+async function handleImport(request, env) {
+  const body = await readBody(request);
+  const token = String(body.token ?? '').trim().replace(/^Bearer\s+/i, '');
+  if (!token) return json({ error: '请粘贴 access token' }, 400);
+  const label = String(body.label ?? '').trim().slice(0, 40);
+  let probe;
+  try {
+    probe = await mcFetch('/token-welfare/status', { body: { activityCodes: [DAILY_SIGN_IN] }, token });
+  } catch (e) {
+    return json({ error: '令牌验证失败：' + e.message }, 400);
+  }
+  const id = randomId(9);
+  const acct = {
+    id,
+    label: label || ('MobileClaw-' + id.slice(0, 4)),
+    accessToken: token,
+    refreshToken: '', expiresAt: 0, device: makeDevice(),
+    lastState: '', lastMsg: '', lastRun: null, lastOkDate: null,
+    lastCredit: null, totalCredit: 0, streak: null,
+  };
+  if (outcomeOf(probe).outcome === 'done') {
+    acct.lastOkDate = bjDay(); acct.lastState = 'already'; acct.lastMsg = '令牌有效，今日已领取';
+  } else {
+    acct.lastMsg = '令牌有效，可签到（无 refresh token，过期后需重新导入）';
+  }
+  await putAccount(env, acct);
+  await saveIndex(env, [...(await listAccounts(env)).filter((x) => x.id !== id), { id, label: acct.label }]);
+  return json({ status: 'ok', label: acct.label });
+}
 
 async function handleList(request, env) {
   const list = await listAccounts(env);
   const out = [];
-  const now = Date.now();
-  const today = bjDay(now);
-
+  const today = bjDay();
   for (const meta of list) {
     const a = await getAccount(env, meta.id);
     if (!a) continue;
     out.push({
       id: a.id,
       label: a.label,
-      region: regionOf(a.region).key,
-      regionName: regionOf(a.region).name,
       lastState: a.lastState,
       lastMsg: a.lastMsg,
-      lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
+      lastRun: a.lastRun || null,
       lastOkDate: a.lastOkDate ?? null,
       lastCredit: a.lastCredit ?? null,
       totalCredit: a.totalCredit ?? 0,
-      totalSigned: a.totalSigned ?? 0,
-      cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
+      streak: a.streak ?? null,
+      hasRefresh: !!a.refreshToken,
       today,
       signedToday: a.lastOkDate === today,
-      ranToday: a.lastRun ? bjDay(a.lastRun) === today : false,
-      via: a.via || '',
-      // 令牌永不下发
+      ranToday: a.lastRun ? a.lastRun.slice(0, 10) === today : false,
+      // access / refresh token 永不下发
     });
   }
-  return json({
-    count: out.length,
-    today,
-    accounts: out,
-  });
+  return json({ count: out.length, today, accounts: out });
+}
+
+async function handleRemove(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  if (!id) return json({ error: '缺少 id' }, 400);
+  await env.MC_KV.delete(acctKey(id));
+  await saveIndex(env, (await listAccounts(env)).filter((x) => x.id !== id));
+  return json({ ok: true, removed: id });
+}
+
+async function handleRename(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  const label = String(body.label ?? '').trim().slice(0, 40);
+  if (!id || !label) return json({ error: '缺少 id 或备注' }, 400);
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+  acct.label = label;
+  await putAccount(env, acct);
+  await saveIndex(env, (await listAccounts(env)).map((x) => (x.id === id ? { ...x, label } : x)));
+  return json({ ok: true, id, label });
 }
 
 async function handleRun(request, env, force) {
@@ -2719,190 +2538,17 @@ async function handleRun(request, env, force) {
   for (const meta of list) {
     const a = await getAccount(env, meta.id);
     if (!a) continue;
-    try {
-      results.push(await signinOne(env, a, { force }));
-    } catch (e) {
-      results.push({ id: a.id, label: a.label, state: 'error', msg: e.message });
-    }
+    try { results.push(await signinOne(env, a, { force })); }
+    catch (e) { results.push({ id: a.id, label: a.label, state: 'error', msg: e.message }); }
   }
   return json({
-    at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
-    count: results.length,
+    at: bjNow(),
+    accounts: results.length,
+    checked: results.filter((r) => r.state === 'checked').length,
+    already: results.filter((r) => ['already', 'skipped'].includes(r.state)).length,
+    failed: results.filter((r) => ['error', 'token_dead', 'ineligible'].includes(r.state)).length,
     results,
   });
-}
-
-async function handleRemove(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  if (!id) return json({ error: '缺少 id' }, 400);
-  await env.QODER_KV.delete(acctKey(id));
-  const list = (await listAccounts(env)).filter((x) => x.id !== id);
-  await saveIndex(env, list);
-  return json({ ok: true, removed: id });
-}
-
-async function handleRename(request, env) {
-  const body = await readBody(request);
-  const id = String(body.id ?? '').trim();
-  const label = String(body.label ?? '').trim().slice(0, 40);
-  if (!id) return json({ error: '缺少 id' }, 400);
-  if (!label) return json({ error: '备注不能为空' }, 400);
-
-  const acct = await getAccount(env, id);
-  if (!acct) return json({ error: '账号不存在' }, 404);
-  acct.label = label;
-  await putAccount(env, acct);
-
-  const list = await listAccounts(env);
-  await saveIndex(env, list.map((x) => (x.id === id ? { ...x, label } : x)));
-  return json({ ok: true, id, label });
-}
-
-/**
- * 诊断：把某个账号此刻从活动接口拿到的原始返回吐出来，方便看「为什么没领到」。
- * 不返回任何令牌；不带 id 时取第一个账号。
- */
-async function handleInspect(request, env) {
-  const url = new URL(request.url);
-  const id = String(url.searchParams.get('id') ?? '').trim();
-
-  let acct = id ? await getAccount(env, id) : null;
-  if (!acct && !id) {
-    const first = (await listAccounts(env))[0];
-    acct = first ? await getAccount(env, first.id) : null;
-  }
-  if (!acct) return json({ error: '没有可诊断的账号' }, 404);
-
-  const region = regionOf(acct.region);
-  let at = String(acct.accessToken || '');
-  let r;
-  try {
-    if (!at) at = await refreshAccount(acct);
-    r = await fetchCampaigns(at, acct, env);
-    if ((r.status === 401 || r.status === 403) && acct.refreshToken) {
-      at = await refreshAccount(acct);
-      await putAccount(env, acct); // 续期会轮换令牌，必须回写
-      r = await fetchCampaigns(at, acct, env);
-    }
-  } catch (e) {
-    return json({ label: acct.label, region: region.key, error: e.message }, 502);
-  }
-
-  const rows = campaignRows(r.json);
-
-  // ?probe=1：同一账号、同一令牌，带/不带风控头各拉一次，直接对比服务端下发了几条活动。
-  // 这是判断「活动列表是不是被客户端身份过滤了」最直接的证据。
-  // ?version=0.4.8 可以用指定版本再拉一次，验证「服务端是不是按 cosy-version 门控活动」
-  let versionProbe = null;
-  const tryVer = String(url.searchParams.get('version') || '').trim();
-  if (tryVer) {
-    const x = await fetchCampaigns(at, acct, env, { risk: true, force: true, version: tryVer })
-      .catch((e) => ({ status: 0, json: {}, text: String(e.message || e) }));
-    versionProbe = {
-      version: tryVer,
-      httpStatus: x.status,
-      count: campaignRows(x.json).length,
-      digest: digestCampaigns(x.json),
-    };
-  }
-
-  let variants = null;
-  if (url.searchParams.get('probe') === '1') {
-    const one = async (risk, force) => {
-      const x = await fetchCampaigns(at, acct, env, { risk, force })
-        .catch((e) => ({ status: 0, json: {}, text: String(e.message || e) }));
-      return {
-        risk,
-        forceRefresh: force,
-        httpStatus: x.status,
-        count: campaignRows(x.json).length,
-        digest: digestCampaigns(x.json),
-      };
-    };
-    variants = [
-      { risk: true, forceRefresh: true, httpStatus: r.status, count: rows.length, digest: digestCampaigns(r.json) },
-      await one(false, true),
-      await one(true, false),
-    ];
-  }
-
-  const rh = await riskHeaders(acct, env);
-  const sent = Object.keys(authHeaders(at, region, rh)).filter((k) => k !== 'authorization');
-  return json({
-    label: acct.label,
-    region: region.key,
-    api: region.api,
-    httpStatus: r.status,
-    count: rows.length,
-    claimable: rows.filter((x) => x && isClaimable(x.claimStatus)).length,
-    digest: digestCampaigns(r.json),
-    sentHeaders: sent,
-    clientVersion: CLIENT_VERSION,
-    versionProbe,
-    variants,
-    /*** 工具会挑哪一条去领，以及凭哪个字段当 id */
-    willClaim: (() => {
-      const t = rows
-        .filter((x) => x && isClaimable(x.claimStatus))
-        .sort((a, b) => actionRank(a.actionType) - actionRank(b.actionType))[0];
-      if (!t) return null;
-      return {
-        actionType: t.actionType ?? null,
-        id: String(t.campaignId || t.campaignKey || t.key || t.id || '') || null,
-        row: t,
-      };
-    })(),
-    campaigns: rows,
-    raw: r.json,
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* 设备通行证：本机 UMID 三件套，一次粘贴长期有效                        */
-/* ------------------------------------------------------------------ */
-
-/**
- * 保存某个账号的设备身份。必须带 accountId —— 没有「全局默认」这回事，
- * 否则刚添加完账号的人会以为自己已经配好了。
- */
-/** 清除某账号的设备身份（不会回落到别处，因为这个账号就是没有了） */
-/* ------------------------------------------------------------------ */
-/* 通用工具                                                            */
-/* ------------------------------------------------------------------ */
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
-  });
-}
-
-function requireAdmin(request, env) {
-  const url = new URL(request.url);
-  const given =
-    request.headers.get('X-Admin-Token') ||
-    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
-    url.searchParams.get('token');
-  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
-  if (!timingSafeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
-  return { ok: true };
-}
-
-function requireCron(request, env) {
-  const secret = env.CRON_SECRET || env.ADMIN_TOKEN;
-  const url = new URL(request.url);
-  const given = request.headers.get('X-Cron-Secret') || url.searchParams.get('key');
-  if (!secret) return { ok: false, res: json({ error: '未配置 CRON_SECRET / ADMIN_TOKEN' }, 500) };
-  if (!timingSafeEqual(given, secret)) return { ok: false, res: json({ error: '口令不对' }, 401) };
-  return { ok: true };
-}
-
-async function readBody(request) {
-  try {
-    return await request.json();
-  } catch {
-    return {};
-  }
 }
 
 const __mod = {
@@ -2910,52 +2556,33 @@ const __mod = {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
     const method = request.method.toUpperCase();
-
     try {
-      if (path === '/cron') {
-        const c = requireCron(request, env);
-        if (!c.ok) return c.res;
-        return handleRun(request, env, false);
-      }
-
       if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
-
       const a = requireAdmin(request, env);
       if (!a.ok) return a.res;
-
-      if (path === '/api/list' && method === 'GET') return handleList(request, env);
       if (path === '/api/login/start' && method === 'POST') return handleLoginStart(request, env);
-      if (path === '/api/login/poll' && method === 'GET') return handleLoginPoll(request, env);
+      if (path === '/api/login/verify' && method === 'POST') return handleLoginVerify(request, env);
+      if (path === '/api/import' && method === 'POST') return handleImport(request, env);
+      if (path === '/api/list' && method === 'GET') return handleList(request, env);
       if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
       if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
-      if (path === '/api/inspect' && method === 'GET') return handleInspect(request, env);
       if (path === '/api/run' && method === 'POST') {
-        const force = url.searchParams.get('force') === '1';
-        return handleRun(request, env, force);
+        return handleRun(request, env, url.searchParams.get('force') === '1');
       }
-
       return json({ error: 'not found' }, 404);
     } catch (e) {
       return json({ error: e.message || String(e) }, 500);
     }
   },
-
-  /** Cloudflare Cron Trigger 到点自动跑 */
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        const list = await listAccounts(env);
-        for (const meta of list) {
-          const acct = await getAccount(env, meta.id);
-          if (!acct) continue;
-          try {
-            await signinOne(env, acct, { force: false });
-          } catch {
-            /* 单账号失败不影响其他账号 */
-          }
-        }
-      })()
-    );
+    ctx.waitUntil((async () => {
+      const list = await listAccounts(env);
+      for (const meta of list) {
+        const acct = await getAccount(env, meta.id);
+        if (!acct) continue;
+        try { await signinOne(env, acct, { force: false }); } catch { /* 单账号失败不影响其他 */ }
+      }
+    })());
   },
 };
 
@@ -4012,17 +3639,12 @@ function wbEnv(env) {
   };
 }
 
-function qoderEnv(env) {
+function mcEnv(env) {
   return {
-    QODER_KV: kvFor(env, 'qoder:'),
-    QODER_MASTER_KEY: env.MASTER_KEY,
+    MC_KV: kvFor(env, 'mc:'),
+    MC_MASTER_KEY: env.MASTER_KEY,
     ADMIN_TOKEN: env.ADMIN_TOKEN,
     CRON_SECRET: env.CRON_SECRET,
-    // UMID 三件套（可选）：让请求看起来来自一台真实客户端。
-    // 由本机 Qoder 客户端 / qodercli 的 runtime-info 组件生成，Worker 造不出来。
-    QODER_MACHINE_TOKEN: env.QODER_MACHINE_TOKEN,
-    QODER_MACHINE_CODE: env.QODER_MACHINE_CODE,
-    QODER_MACHINE_TYPE: env.QODER_MACHINE_TYPE,
   };
 }
 
@@ -4114,7 +3736,7 @@ async function runAll(env, origin, force) {
   for (const [key, mod, e] of [
     ['trae', Trae, traeEnv(env)],
     ['wb', WorkBuddy, wbEnv(env)],
-    ['qoder', Qoder, qoderEnv(env)],
+    ['mc', MobileClaw, mcEnv(env)],
     ['mm', MiniMax, mmEnv(env)],
     ['hw', Huawei, hwEnv(env)],
   ]) {
@@ -4461,7 +4083,7 @@ async function sendQQ(cfg, text) {
 }
 
 /* ---- 汇总文本 ---- */
-const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', qoder: 'Qoder', mm: 'MiniMax', hw: '华为码道' };
+const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', mc: 'MobileClaw', mm: 'MiniMax', hw: '华为码道' };
 
 function tally(d) {
   const rs = Array.isArray(d?.results) ? d.results : [];
@@ -4480,7 +4102,7 @@ function formatReport(result) {
   lines.push('📋 签到完成 · ' + (at ? at.slice(5, 16) : ''));
 
   let anyBad = false;
-  for (const key of ['trae', 'wb', 'qoder', 'mm', 'hw']) {
+  for (const key of ['trae', 'wb', 'mc', 'mm', 'hw']) {
     const d = result[key];
     const name = PLATFORM_LABEL[key];
     if (!d) continue;
@@ -4833,7 +4455,7 @@ const PAGE = `<!DOCTYPE html>
     <nav class="tabs">
       <button class="tab on" data-tab="trae">Trae <b id="cntTrae">0</b></button>
       <button class="tab" data-tab="wb">WorkBuddy <b id="cntWb">0</b></button>
-      <button class="tab" data-tab="qoder">Qoder <b id="cntQoder">0</b></button>
+      <button class="tab" data-tab="mc">MobileClaw <b id="cntMc">0</b></button>
       <button class="tab" data-tab="mm">MiniMax <b id="cntMm">0</b></button>
       <button class="tab" data-tab="hw">华为码道 <b id="cntHw">0</b></button>
     </nav>
@@ -4897,29 +4519,41 @@ const PAGE = `<!DOCTYPE html>
       </div>
     </section>
 
-    <section class="panel" id="panel-qoder" hidden>
+    <section class="panel" id="panel-mc" hidden>
       <div class="grid">
         <div class="col">
           <div class="card actions">
-            <button class="pri" data-run="qoder">立即签到</button>
-            <button data-refresh="qoder">刷新</button>
-            <div class="err" id="err-qoder"></div>
+            <button class="pri" data-run="mc">立即签到</button>
+            <button data-refresh="mc">刷新</button>
+            <div class="err" id="err-mc"></div>
           </div>
           <div class="card">
-            <div class="card-head"><h2>Qoder 账号</h2><span class="meta" id="lastRun-qoder">—</span></div>
-            <div class="list" id="list-qoder"><div class="empty">加载中…</div></div>
+            <div class="card-head"><h2>MobileClaw 账号</h2><span class="meta" id="lastRun-mc">—</span></div>
+            <div class="list" id="list-mc"><div class="empty">加载中…</div></div>
           </div>
         </div>
         <div class="col">
           <div class="card">
-            <div class="card-head"><h2>添加账号 · Qoder</h2></div>
-            <div class="row">
-              <button class="pri" id="qoderAddCn">添加账号（国内版）</button>
+            <div class="card-head"><h2>短信登录 · MobileClaw</h2></div>
+            <input id="mcPhone" placeholder="手机号（+86，11 位）">
+            <div class="row" style="margin-top:8px">
+              <button id="mcSendCode">获取验证码</button>
             </div>
-            <div class="hint" id="qoderQrStatus">点按钮在新窗口打开官方授权页，用要签到的账号确认一次，账号会自动保存。</div>
-
+            <input id="mcCode" style="margin-top:10px" placeholder="短信验证码">
+            <input id="mcLabel" style="margin-top:8px" placeholder="备注（可选）">
+            <div class="row" style="margin-top:8px">
+              <button class="pri" id="mcAdd">登录并保存</button>
+            </div>
+            <div class="err" id="mcAddErr"></div>
+            <div class="hint" id="mcAuthStatus">填手机号点「获取验证码」，收到短信后填验证码，点「登录并保存」。手机号用官方 RSA 公钥加密传输，Worker 不保存密码。</div>
+            <div class="hint">登录后 token 会加密存在你自己的 KV 里，每天自动签到，过期自动续期，一般不用再登录。签到额度以官方页面为准，活动到 12/31，仅个人工作区有效。</div>
+            <details style="margin-top:10px">
+              <summary class="hint" style="cursor:pointer">短信登不上？手动导入 token（高级）</summary>
+              <input id="mcToken" type="password" style="margin-top:8px" placeholder="粘贴 access token（明文，不含 Bearer）">
+              <div class="row" style="margin-top:8px"><button id="mcImport">导入并保存</button></div>
+              <div class="hint">手动导入没有 refresh token，过期后需重新导入。</div>
+            </details>
           </div>
-
         </div>
       </div>
     </section>
@@ -4980,7 +4614,7 @@ const PAGE = `<!DOCTYPE html>
 <script>
 var $ = function(s){ return document.querySelector(s); };
 var PWD_KEY = 'signin-admin-pwd';
-var state = { tok:'', tab:'trae', data:{ trae:null, wb:null, qoder:null, mm:null, hw:null } };
+var state = { tok:'', tab:'trae', data:{ trae:null, wb:null, mc:null, mm:null, hw:null } };
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
@@ -5027,24 +4661,16 @@ function msgWb(a){
   return '';
 }
 
-function tagQoder(a, now){
+function tagMc(a, now){
   if(a.signedToday) return '<span class="tag t-ok">已签</span>';
-  if(a.cooldownUntil && a.cooldownUntil > now){
-    return '<span class="tag t-warn">限流 ' + Math.ceil((a.cooldownUntil-now)/60000) + ' 分钟</span>';
-  }
   if(a.lastState==='token_dead') return '<span class="tag t-bad">令牌失效</span>';
-  if(a.lastState==='pending' && a.ranToday) return '<span class="tag t-warn">待确认</span>';
+  if(a.lastState==='ineligible') return '<span class="tag t-warn">无资格</span>';
   if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">签到失败</span>';
-  if(a.lastState==='wait' && a.ranToday){
-    return '<span class="tag t-idle">无可领</span>';
-  }
   return '<span class="tag t-idle">今日未签</span>';
 }
-function msgQoder(a){
-  if(a.signedToday) return a.lastMsg || '';
-  if(a.lastState==='token_dead' || a.lastState==='error' || a.lastState==='pending' || a.lastState==='wait'){
-    return a.lastMsg || '';
-  }
+function msgMc(a){
+  if(a.signedToday) return a.lastState==='checked' ? (a.lastMsg||'') : (a.lastMsg||'');
+  if(a.lastState==='token_dead' || a.lastState==='error' || a.lastState==='ineligible') return a.lastMsg || '';
   return '';
 }
 
@@ -5120,19 +4746,19 @@ function login(password){
 }
 
 function logout(msg){
-  stopWbQr(); stopQoderQr();
+  stopWbQr();
   state.tok = '';
-  state.data = { trae:null, wb:null, qoder:null, mm:null, hw:null };
+  state.data = { trae:null, wb:null, mc:null, mm:null, hw:null };
   stopMmPoll();
   localStorage.removeItem(PWD_KEY);
   $('#pwd').value = '';
   $('#list-trae').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-wb').innerHTML = '<div class="empty">加载中…</div>';
-  $('#list-qoder').innerHTML = '<div class="empty">加载中…</div>';
+  $('#list-mc').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-mm').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-hw').innerHTML = '<div class="empty">加载中…</div>';
   $('#statAll').textContent = '—';
-  showErr('trae',''); showErr('wb',''); showErr('qoder',''); showErr('mm',''); showErr('hw','');
+  showErr('trae',''); showErr('wb',''); showErr('mc',''); showErr('mm',''); showErr('hw','');
   setLoginErr(msg || '');
   $('#mainView').hidden = true;
   $('#loginView').hidden = false;
@@ -5198,28 +4824,25 @@ function renderWb(d){
   bindDel();
 }
 
-function renderQoder(d){
-  var box = $('#list-qoder'), now = Date.now();
-  state.data.qoder = d;
-  $('#lastRun-qoder').textContent = lastRunOf(d.accounts);
-  $('#cntQoder').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
-  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
-  var warn = '';
-  box.innerHTML = warn
-    + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
+function renderMc(d){
+  var box = $('#list-mc'), now = Date.now();
+  state.data.mc = d;
+  $('#lastRun-mc').textContent = lastRunOf(d.accounts);
+  $('#cntMc').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
+  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，在右侧粘贴 access token 导入</div>'; return; }
+  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>连签</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
-        var m = msgQoder(a);
+        var m = msgMc(a);
         var gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
-        var rgn = '<span class="rgn" title="国内版 qoder.com.cn">国内版</span>';
         return '<tr>'
-          + '<td class="labcell" data-label="备注">' + labCellHtml('qoder', a.id, a.label, rgn) + '</td>'
-          + '<td class="st" data-label="状态">' + tagQoder(a, now)
+          + '<td class="labcell" data-label="备注">' + labCellHtml('mc', a.id, a.label) + '</td>'
+          + '<td class="st" data-label="状态">' + tagMc(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
           + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
+          + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : a.streak + ' 天') + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
-          + '<td data-label="操作" class="ops">'
-            + '<button data-del="qoder|' + esc(a.id) + '">删除</button></td>'
+          + '<td data-label="操作"><button data-del="mc|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
       }).join('') + '</tbody></table>'
     + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
@@ -5341,7 +4964,7 @@ function bindDel(){
 }
 
 function renderStat(){
-  var loaded = ['trae','wb','qoder','mm','hw'].filter(function(k){ return state.data[k]; });
+  var loaded = ['trae','wb','mc','mm','hw'].filter(function(k){ return state.data[k]; });
   if(!loaded.length){ $('#statAll').textContent = '—'; return; }
   var all = [];
   loaded.forEach(function(k){ all = all.concat(state.data[k].accounts || []); });
@@ -5352,11 +4975,11 @@ function renderStat(){
 /* ---------------- 加载与签到 ---------------- */
 
 var API_URL = {
-  list:  { trae:'/trae/api/list', wb:'/wb/api/list', qoder:'/qoder/api/list', mm:'/mm/api/list', hw:'/hw/api/list' },
-  run:   { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1', qoder:'/qoder/api/run?force=1', mm:'/mm/api/run?force=1', hw:'/hw/api/run?force=1' },
-  rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename', qoder:'/qoder/api/rename', mm:'/mm/api/rename', hw:'/hw/api/rename' },
-  remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove', qoder:'/qoder/api/remove', mm:'/mm/api/remove', hw:'/hw/api/remove' },
-  name:  { trae:'Trae', wb:'WorkBuddy', qoder:'Qoder', mm:'MiniMax', hw:'华为码道' }
+  list:  { trae:'/trae/api/list', wb:'/wb/api/list', mc:'/mc/api/list', mm:'/mm/api/list', hw:'/hw/api/list' },
+  run:   { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1', mc:'/mc/api/run?force=1', mm:'/mm/api/run?force=1', hw:'/hw/api/run?force=1' },
+  rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename', mc:'/mc/api/rename', mm:'/mm/api/rename', hw:'/hw/api/rename' },
+  remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove', mc:'/mc/api/remove', mm:'/mm/api/remove', hw:'/hw/api/remove' },
+  name:  { trae:'Trae', wb:'WorkBuddy', mc:'MobileClaw', mm:'MiniMax', hw:'华为码道' }
 };
 
 function load(p){
@@ -5364,7 +4987,7 @@ function load(p){
     .then(function(d){
       if(p === 'trae') renderTrae(d);
       else if(p === 'wb') renderWb(d);
-      else if(p === 'qoder') renderQoder(d);
+      else if(p === 'mc') renderMc(d);
       else if(p === 'mm') renderMm(d);
       else renderHw(d);
       renderStat();
@@ -5373,7 +4996,7 @@ function load(p){
 }
 
 function loadAll(){
-  return Promise.all([load('trae'), load('wb'), load('qoder'), load('mm'), load('hw')]);
+  return Promise.all([load('trae'), load('wb'), load('mc'), load('mm'), load('hw')]);
 }
 
 function runOne(p){
@@ -5399,7 +5022,7 @@ function runAll(){
   api('/api/run-all?force=1', { method:'POST', body:'{}' })
     .then(function(d){
       var lines = [];
-      ['trae','wb','qoder','mm','hw'].forEach(function(k){
+      ['trae','wb','mc','mm','hw'].forEach(function(k){
         var r = d[k] || {};
         if(r.error){ lines.push(API_URL.name[k] + ': ' + r.error); return; }
         (r.results || []).forEach(function(x){
@@ -5422,7 +5045,7 @@ document.querySelectorAll('.tab').forEach(function(t){
     var p = t.dataset.tab;
     state.tab = p;
     document.querySelectorAll('.tab').forEach(function(x){ x.classList.toggle('on', x === t); });
-    ['trae','wb','qoder','mm','hw'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
+    ['trae','wb','mc','mm','hw'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
   };
 });
 
@@ -5548,70 +5171,73 @@ $('#wbQr').onclick = function(){
     });
 };
 
-/* ---------------- Qoder 设备授权登录（国内版） ---------------- */
-
-var qoderNonce = '', qoderTimer = null;
-function stopQoderQr(){ if(qoderTimer){ clearInterval(qoderTimer); qoderTimer = null; } }
-
-function bindQoderAdd(sel, region, regionName){
-  var btn = $(sel);
-  btn.onclick = function(){
-    stopQoderQr();
-    btn.disabled = true;
-    var old = btn.textContent;
-    btn.textContent = '获取中…';
-    showErr('qoder', '');
-    $('#qoderQrStatus').textContent = '正在向' + regionName + '申请设备授权…';
-
-    /* 同步先开空窗口，避免接口返回后再开被拦截 */
-    var win = window.open('about:blank', 'qoder-login', 'width=640,height=880');
-
-    api('/qoder/api/login/start', { method:'POST', body: JSON.stringify({ region: region }) })
-      .then(function(d){
-        qoderNonce = d.nonce;
-        var opened = false;
-        if(win && !win.closed){
-          try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
-        }
-        if(opened){
-          $('#qoderQrStatus').textContent = '已在新窗口打开' + regionName + '授权页，登录并确认后本页会自动保存账号。';
-        }else{
-          $('#qoderQrStatus').innerHTML = '新窗口被拦截了：'
-            + '<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开' + regionName + '授权页</a>';
-        }
-        btn.textContent = old;
-        btn.disabled = false;
-
-        var n = 0;
-        qoderTimer = setInterval(function(){
-          if(n++ > 150){
-            stopQoderQr();
-            $('#qoderQrStatus').textContent = '授权超时，请重新点「添加账号（' + regionName + '）」';
-            return;
-          }
-          api('/qoder/api/login/poll?nonce=' + encodeURIComponent(qoderNonce)).then(function(r){
-            if(r.status === 'ok'){
-              stopQoderQr();
-              if(win && !win.closed){ try { win.close(); } catch(e){} }
-              $('#qoderQrStatus').textContent = regionName + '登录成功，已保存为「' + r.label + '」';
-              load('qoder');
-            }
-          }).catch(function(e){
-            stopQoderQr();
-            $('#qoderQrStatus').textContent = String(e.message || e);
-          });
-        }, 2500);
-      })
-      .catch(function(e){
-        if(win && !win.closed){ try { win.close(); } catch(err){} }
-        showErr('qoder', e);
-        btn.textContent = old;
-        btn.disabled = false;
-      });
-  };
+/* ---------------- MobileClaw 短信登录 ---------------- */
+var mcNonce = '', mcTimer = null;
+/* 模板字符串里反斜杠 d 会被吃掉变成字母 d，所以这里统一用 [0-9]；
+   同时清掉复制粘贴带进来的空格、横线、全角数字和 +86 前缀 */
+function mcNormPhone(v){
+  var s = String(v == null ? '' : v);
+  s = s.replace(/[\\uFF10-\\uFF19]/g, function(c){ return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); });
+  s = s.replace(/[^0-9]/g, '');
+  if(s.length === 13 && s.slice(0,2) === '86') s = s.slice(2);
+  return s;
 }
-
-bindQoderAdd('#qoderAddCn', 'cn', '国内版');
+function mcSendCode(){
+  var btn = $('#mcSendCode'), old = btn.textContent;
+  var phone = mcNormPhone($('#mcPhone').value);
+  $('#mcPhone').value = phone;
+  if(!/^1[3-9][0-9]{9}$/.test(phone)){ $('#mcAddErr').textContent = '请输入有效的 11 位手机号（已自动忽略空格和符号）'; return; }
+  $('#mcAddErr').textContent = '';
+  btn.disabled = true; btn.textContent = '发送中…';
+  api('/mc/api/login/start', { method:'POST', body: JSON.stringify({ phone:phone }) })
+    .then(function(d){
+      mcNonce = d.nonce;
+      $('#mcAuthStatus').textContent = '验证码已发送，请在 15 分钟内填写并登录。';
+      var left = 60;
+      btn.textContent = left + 's 后重发';
+      clearInterval(mcTimer);
+      mcTimer = setInterval(function(){
+        left--;
+        if(left <= 0){ clearInterval(mcTimer); btn.disabled = false; btn.textContent = old; }
+        else btn.textContent = left + 's 后重发';
+      }, 1000);
+    })
+    .catch(function(e){ $('#mcAddErr').textContent = String(e.message || e); btn.disabled = false; btn.textContent = old; });
+}
+function addMc(){
+  var btn = $('#mcAdd'), old = btn.textContent;
+  var code = String($('#mcCode').value || '').trim();
+  if(!mcNonce){ $('#mcAddErr').textContent = '请先点「获取验证码」'; return; }
+  if(!/^[0-9]{4,8}$/.test(code)){ $('#mcAddErr').textContent = '请填写短信验证码'; return; }
+  btn.disabled = true; btn.textContent = '登录中…';
+  $('#mcAddErr').textContent = '';
+  api('/mc/api/login/verify', { method:'POST', body: JSON.stringify({ nonce:mcNonce, code:code, label:$('#mcLabel').value }) })
+    .then(function(d){
+      $('#mcCode').value = ''; mcNonce = '';
+      $('#mcAuthStatus').textContent = '已保存为「' + d.label + '」，登录成功，可以签到了。';
+      load('mc');
+    })
+    .catch(function(e){ $('#mcAddErr').textContent = String(e.message || e); })
+    .then(function(){ btn.disabled = false; btn.textContent = old; });
+}
+function importMc(){
+  var btn = $('#mcImport'), old = btn.textContent;
+  var token = String($('#mcToken').value || '').trim();
+  if(!token){ $('#mcAddErr').textContent = '请粘贴 access token'; return; }
+  btn.disabled = true; btn.textContent = '验证中…';
+  $('#mcAddErr').textContent = '';
+  api('/mc/api/import', { method:'POST', body: JSON.stringify({ token:token, label:$('#mcLabel').value }) })
+    .then(function(d){
+      $('#mcToken').value = '';
+      $('#mcAuthStatus').textContent = '已保存为「' + d.label + '」，令牌有效，可以签到了。';
+      load('mc');
+    })
+    .catch(function(e){ $('#mcAddErr').textContent = String(e.message || e); })
+    .then(function(){ btn.disabled = false; btn.textContent = old; });
+}
+if($('#mcSendCode')) $('#mcSendCode').onclick = mcSendCode;
+if($('#mcAdd')) $('#mcAdd').onclick = addMc;
+if($('#mcImport')) $('#mcImport').onclick = importMc;
 
 
 /* ---------------- MiniMax Code 设备码授权 ---------------- */
@@ -6028,7 +5654,7 @@ export default {
           at: new Date(Date.now() + 8 * 3600e3).toISOString().replace('Z', ' +08:00'),
           trae: { results: [{ label: '示例账号', state: 'checked', msg: '+50 积分' }] },
           wb: { results: [{ label: '示例主号', state: 'skipped', msg: '今日已完成' }] },
-          qoder: { results: [{ label: '示例号', state: 'checked', msg: '领取成功 +100 credits' }] },
+          mc: { results: [{ label: '示例号', state: 'checked', msg: '签到成功 +1000000 Token' }] },
           mm: { results: [{ label: '示例号', state: 'checked', msg: '签到成功 +400 积分' }] },
           hw: { results: [{ label: '示例号', state: 'checked', msg: '签到成功 +1000 积分' }] },
         };
@@ -6037,15 +5663,15 @@ export default {
       }
 
       // 平台命名空间：/trae/api/* → 模块内的 /api/*
-      if (['/trae', '/wb', '/qoder', '/mm', '/hw'].includes(path)) return Response.redirect(url.origin + '/', 302);
+      if (['/trae', '/wb', '/mc', '/mm', '/hw'].includes(path)) return Response.redirect(url.origin + '/', 302);
       if (path.startsWith('/trae/')) {
         return await Trae.fetch(repath(request, path.slice(5) || '/'), traeEnv(env), ctx);
       }
       if (path.startsWith('/wb/')) {
         return await WorkBuddy.fetch(repath(request, path.slice(3) || '/'), wbEnv(env), ctx);
       }
-      if (path.startsWith('/qoder/')) {
-        return await Qoder.fetch(repath(request, path.slice(6) || '/'), qoderEnv(env), ctx);
+      if (path.startsWith('/mc/')) {
+        return await MobileClaw.fetch(repath(request, path.slice(3) || '/'), mcEnv(env), ctx);
       }
       if (path.startsWith('/mm/')) {
         return await MiniMax.fetch(repath(request, path.slice(3) || '/'), mmEnv(env), ctx);
@@ -6069,7 +5695,7 @@ export default {
         for (const [mod, e] of [
           [Trae, traeEnv(env)],
           [WorkBuddy, wbEnv(env)],
-          [Qoder, qoderEnv(env)],
+          [MobileClaw, mcEnv(env)],
           [MiniMax, mmEnv(env)],
           [Huawei, hwEnv(env)],
         ]) {
