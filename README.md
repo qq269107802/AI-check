@@ -1,6 +1,6 @@
-#  · 五平台云端签到
+#  · 平台云端签到
 
-一个 Cloudflare Worker 单文件控制台，每天自动签到领积分：**Trae / WorkBuddy / Mobile claw / MiniMax Code / 华为码道（CodeArts）**。
+一个 Cloudflare Worker 单文件控制台，每天自动签到领积分：**Trae / WorkBuddy / Mobile claw / MiniMax Code /豆包/ 华为码道（CodeArts）**。
 
 ## 部署到 Cloudflare Workers
 
@@ -31,7 +31,7 @@ CLOUDFLARE_API_TOKEN=xxx python deploy.py <AccountID>
 | mobile claw | 国内版设备授权，手机登陆 | （好像无法签到，懒得换了）
 | MiniMax Code | 控制台点「添加账号」→ 打开官方授权页 → 输入页面上显示的用户码并确认 → 控制台自动保存 |
 | 华为码道 | 控制台点「添加账号」→ 华为云登录授权 → 把跳回 `127.0.0.1:8791/authentication?secret=…` 的整段链接粘贴进来（粘贴即绑定） |
-
+|豆包|  cookies登陆
 MiniMax 的 refresh token 会由 Worker 自动轮换；华为码道的临时 AK/SK 有有效期，过期后重新授权一次即可。
 
 ## 数据与安全
