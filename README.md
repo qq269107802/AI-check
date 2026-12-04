@@ -1,6 +1,6 @@
 #  · 五平台云端签到
 
-一个 Cloudflare Worker 单文件控制台，每天自动签到领积分：**Trae / WorkBuddy / Qoder / MiniMax Code / 华为码道（CodeArts）**。
+一个 Cloudflare Worker 单文件控制台，每天自动签到领积分：**Trae / WorkBuddy / Mobile claw / MiniMax Code / 华为码道（CodeArts）**。
 
 ## 部署到 Cloudflare Workers
 
