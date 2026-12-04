@@ -1,43 +1,45 @@
 /**
- * Trae + WorkBuddy + MiniMax Code + 华为码道 + MobileClaw 每日签到 —— Cloudflare Worker（单文件）
+ * Trae + WorkBuddy + MiniMax Code + 华为码道 + MobileClaw + 豆包 每日签到 —— Cloudflare Worker（单文件）
  *
- * 一个 Worker 同时管理五个平台的每日签到：一套部署、一个控制台、一条定时任务。
- * 五个平台各自独立完成登录态维护与签到，账号数据存在同一个 KV 里，
- * 按 trae: / wb: / mm: / hw: / mc: 前缀隔离，互不干扰。
+ * 一个 Worker 同时管理六个平台的每日签到：一套部署、一个控制台、一条定时任务。
+ * 六个平台各自独立完成登录态维护与签到，账号数据存在同一个 KV 里，
+ * 按 trae: / wb: / mm: / hw: / mc: / doubao: 前缀隔离，互不干扰。
  *
- * 代码结构（四段）：
+ * 代码结构：
  *   1. Trae 模块      设备身份、抖音扫码授权、签到与积分查询
  *   2. WorkBuddy 模块 扫码授权、令牌轮换、签到
  *   3. MobileClaw     手动导入令牌 / 每日签到领 Token
  *   4. MiniMax Code   OAuth 设备码授权、令牌轮换、400 积分签到
  *   5. 华为码道       浏览器授权 AK/SK、SDK 签名、积分签到
- *   6. 外壳           绑定适配 + 路由分发 + 控制台页面
+ *   6. 豆包           手动粘贴 Cookie 保活签到 / 可选抓包自定义签到接口
+ *   7. 外壳           绑定适配 + 路由分发 + 控制台页面
  *
- * 环境绑定（五个平台共用一个 KV，按 trae: / wb: / mm: / hw: / mc: 前缀隔离）：
+ * 环境绑定（六个平台共用一个 KV，按前缀隔离）：
  *
  *   KV 绑定    KV            （一个命名空间即可）
- *   Secret     MASTER_KEY    32 字节随机值的 base64，五个平台共用
+ *   Secret     MASTER_KEY    32 字节随机值的 base64，六个平台共用
  *   Secret     ADMIN_TOKEN   控制台登录密码
  *   Secret     CRON_SECRET   （可选）/cron 独立口令，缺省回落到 ADMIN_TOKEN
  *
  * 只认这几个名字，不需要按平台拆成多份绑定。
  *
  * 路由：
- *   /                     控制台（五个平台的标签页）
- *   /cron                 定时入口，五个平台依次签到
+ *   /                     控制台（六个平台的标签页）
+ *   /cron                 定时入口，六个平台依次签到
  *   /api/ping             密码校验
- *   /api/run-all          五个平台一起签
+ *   /api/run-all          六个平台一起签
  *   /trae/api/*           Trae 的管理接口
  *   /wb/api/*             WorkBuddy 的管理接口
  *   /mc/api/*             MobileClaw 的管理接口
  *   /mm/api/*             MiniMax Code 的管理接口
  *   /hw/api/*             华为码道的管理接口
+ *   /doubao/api/*         豆包的管理接口
  *   /oauth/callback       Trae 扫码回调（授权链接里写死这个路径，必须在根）
  *
  * Cron 配置（Cloudflare 的 cron 走 UTC，比北京时间慢 8 小时）：
  *   北京 08:10 = UTC 00:10    crons = ["10 0 * * *"]
  *   北京 10:20 = UTC 02:20    crons = ["20 2 * * *"]   ← 下午补的一轮
- * 第一轮把五个平台各跑一遍，第二轮下午再兜一次，防止漏签；
+ * 第一轮把六个平台各跑一遍，第二轮下午再兜一次，防止漏签；
  * 当天已签的平台会自动跳过。
  * 签到本身是幂等的（今天签过就跳过），想多兜几次只是在数组里多加一条时间。
  */
@@ -3691,8 +3693,432 @@ const __mod = {
 return { fetch: __mod.fetch, scheduled: __mod.scheduled };
 })();
 
+
 /* ================================================================== */
-/* 模块六：外壳 —— 绑定适配 / 路由分发 / 控制台 */
+/* 模块六：豆包（Doubao）—— Cookie 保活签到 / 自定义抓包接口           */
+/* ================================================================== */
+
+/**
+ * 豆包积分规则（2026-12 现状）：每日首次登录/访问豆包即自动发放 80-150「幸运积分」，
+ * 当日 24:00（北京时间）清零。官方没有公开签到接口，活动页 landing/checkin 需要
+ * 官方 SDK 现场生成的 biz_params，服务端直接调用会返回 710010702 并「吃掉当天额度」
+ * （不可回滚）。所以本模块默认走稳妥的「Cookie 保活签到」：带客户端 UA + Cookie
+ * 读一次 /chat/，再用 /samantha/user/preference/get 探针确认登录态有效即算完成。
+ *
+ * 高级用户如已抓包确认某个签到接口用服务端请求就能成功（返回 code=0 / 签到成功），
+ * 可在添加账号时填「自定义签到接口」，Worker 会改用它并按响应关键词判定；命中
+ * 710010702 会明确提示改用保活模式，绝不把回执当成功。
+ *
+ * 凭据：完整 Cookie（需含 sessionid 或 sessionid_ss），AES-GCM 加密存 KV，永不下发。
+ *   GET  https://www.doubao.com/chat/                         模拟当天首次访问
+ *   POST https://www.doubao.com/samantha/user/preference/get   登录态探针
+ */
+const Doubao = (() => {
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+const BASE = 'https://www.doubao.com';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.177 Safari/537.36 SamanthaDoubao/2.33.5';
+const INDEX_KEY = 'index:accounts';
+const acctKey = (id) => 'acct:' + id;
+
+function b64encode(buf) {
+  let s = '';
+  for (const b of new Uint8Array(buf)) s += String.fromCharCode(b);
+  return btoa(s);
+}
+function b64decode(str) {
+  const bin = atob(String(str).replace(/\s+/g, ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function randomId(bytes = 12) {
+  return btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(bytes))))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+function safeEqual(a, b) {
+  const x = enc.encode(String(a ?? ''));
+  const y = enc.encode(String(b ?? ''));
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+function requireAdmin(request, env) {
+  const url = new URL(request.url);
+  const given =
+    request.headers.get('X-Admin-Token') ||
+    (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '') ||
+    url.searchParams.get('token');
+  if (!env.ADMIN_TOKEN) return { ok: false, res: json({ error: '未配置 ADMIN_TOKEN' }, 500) };
+  if (!safeEqual(given, env.ADMIN_TOKEN)) return { ok: false, res: json({ error: '登录密码不正确' }, 401) };
+  return { ok: true };
+}
+async function readBody(request) {
+  try { return await request.json(); } catch { return {}; }
+}
+
+/* -------------------- 加密存储（独立信息域） -------------------- */
+async function deriveKey(env, salt) {
+  const raw = env.DOUBAO_MASTER_KEY;
+  if (!raw) throw new Error('缺少 MASTER_KEY');
+  let master;
+  try { master = b64decode(raw.trim()); } catch { throw new Error('MASTER_KEY 不是合法 base64'); }
+  if (master.length !== 32) throw new Error('MASTER_KEY 必须是 32 字节（base64 后 44 字符）');
+  const base = await crypto.subtle.importKey('raw', master, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('doubao/v1/account') },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+async function sealRecord(env, obj) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(env, salt);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, enc.encode(JSON.stringify(obj)));
+  return JSON.stringify({ v: 1, s: b64encode(salt), i: b64encode(iv), d: b64encode(ct) });
+}
+async function openRecord(env, text) {
+  const box = JSON.parse(text);
+  if (box.v !== 1) throw new Error('不认识的记录版本');
+  const key = await deriveKey(env, b64decode(box.s));
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decode(box.i) }, key, b64decode(box.d));
+  return JSON.parse(dec.decode(pt));
+}
+async function listAccounts(env) {
+  const raw = await env.DOUBAO_KV.get(INDEX_KEY);
+  return raw ? JSON.parse(raw) : [];
+}
+async function saveIndex(env, list) {
+  await env.DOUBAO_KV.put(INDEX_KEY, JSON.stringify(list));
+}
+async function getAccount(env, id) {
+  const raw = await env.DOUBAO_KV.get(acctKey(id));
+  return raw ? openRecord(env, raw) : null;
+}
+async function putAccount(env, acct) {
+  await env.DOUBAO_KV.put(acctKey(acct.id), await sealRecord(env, acct));
+}
+const bjDay = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().slice(0, 10);
+const bjNow = (ms = Date.now()) => new Date(ms + 8 * 3600e3).toISOString().replace('Z', ' +08:00');
+
+/* -------------------- 请求构造 -------------------- */
+function cookieHeaders(cookie, extra) {
+  const h = {
+    accept: 'application/json, text/plain, */*',
+    'content-type': 'application/json',
+    cookie: String(cookie || ''),
+    origin: BASE,
+    referer: BASE + '/chat/',
+    'user-agent': UA,
+  };
+  if (extra && typeof extra === 'object') {
+    for (const k of Object.keys(extra)) {
+      if (String(k).toLowerCase() === 'cookie') continue; // cookie 只认上面那一处
+      h[k] = extra[k];
+    }
+  }
+  return h;
+}
+function parseExtraHeaders(raw) {
+  if (!raw) return null;
+  try {
+    const o = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return o && typeof o === 'object' ? o : null;
+  } catch { return null; }
+}
+
+/** 登录态探针：preference/get 返回 code=0 视为 Cookie 有效 */
+async function probe(cookie) {
+  const res = await fetch(BASE + '/samantha/user/preference/get', {
+    method: 'POST',
+    headers: cookieHeaders(cookie),
+    body: '{}',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(20000),
+  });
+  if (res.status === 401 || res.status === 403) {
+    return { ok: false, dead: true, msg: 'Cookie 已失效（HTTP ' + res.status + '）' };
+  }
+  const text = await res.text();
+  let body = {};
+  try { body = text ? JSON.parse(text) : {}; } catch { /* 非 JSON 按空处理 */ }
+  const code = Number(body.code ?? body.status ?? 0);
+  if (code !== 0 && Number.isFinite(code)) {
+    const msg = String(body.message || body.msg || '');
+    return { ok: false, dead: /login|auth|expire|登录|失效/i.test(msg), msg: '探针拒绝：' + (msg || ('code=' + code)) };
+  }
+  return { ok: true };
+}
+
+/** 模拟当天首次登录访问，不产生会话记录 */
+async function visitChat(cookie) {
+  const res = await fetch(BASE + '/chat/', {
+    method: 'GET',
+    headers: cookieHeaders(cookie),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(20000),
+  });
+  if (res.status === 401 || res.status === 403) return { ok: false, dead: true, msg: 'Cookie 已失效（HTTP ' + res.status + '）' };
+  return { ok: res.status < 400, status: res.status };
+}
+
+/** 判定自定义接口的业务结果 */
+function claimOutcome(body, text) {
+  const msg = String(body?.message || body?.msg || body?.message_detail || '');
+  const code = Number(body?.code ?? body?.code_no ?? -999);
+  const raw = String(text || '');
+  if (/710010702/.test(raw) || code === 710010702) {
+    return { state: 'error', msg: '活动页要求官方 SDK 风控字段，服务端无法直接签（请改用 Cookie 保活模式，或去豆包电脑版手动点一次）' };
+  }
+  if (body?.checked_in === true || body?.data?.checked_in === true || body?.data?.checked_in_today === true) {
+    return { state: 'checked', msg: '签到成功' };
+  }
+  if (/已签|已领|重复|明天再来|already/i.test(msg)) return { state: 'already', msg: '今日已签' };
+  if (code === 0 && /签到成功|领取成功|成功|success/i.test(msg)) {
+    return { state: 'checked', msg: (msg || '签到成功').slice(0, 60) };
+  }
+  return { state: 'error', msg: ('code=' + code + ' ' + msg).trim().slice(0, 120) || raw.slice(0, 120) };
+}
+
+/** 自定义抓包接口（高级） */
+async function claimCustom(acct) {
+  const url = String(acct.checkinUrl || '').trim();
+  if (!url) return null;
+  const method = String(acct.checkinMethod || 'POST').toUpperCase();
+  const headers = cookieHeaders(acct.cookie, parseExtraHeaders(acct.extraHeaders));
+  if (method !== 'GET') headers['content-type'] = 'application/json';
+  const res = await fetch(url, {
+    method,
+    headers,
+    ...(method === 'GET' ? {} : { body: String(acct.checkinBody || '{}') }),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(20000),
+  });
+  if (res.status === 401 || res.status === 403) return { state: 'error', dead: true, msg: 'Cookie 已失效（HTTP ' + res.status + '）' };
+  const text = await res.text();
+  let body = {};
+  try { body = text ? JSON.parse(text) : {}; } catch { /* 留空 */ }
+  const out = claimOutcome(body, text);
+  if (res.status >= 400 && out.state === 'error' && !out.dead) out.msg = 'HTTP ' + res.status + ' · ' + out.msg;
+  return out;
+}
+
+/* -------------------- 单个账号签到 -------------------- */
+async function signinOne(env, acct, { force = false } = {}) {
+  const now = Date.now();
+  const today = bjDay(now);
+  const base = { id: acct.id, label: acct.label };
+  if (!force && acct.lastOkDate === today) return { ...base, state: 'skipped', msg: '今日已完成' };
+  if (!acct.cookie) {
+    acct.lastState = 'token_dead';
+    acct.lastMsg = '没有 Cookie，请重新添加账号';
+    acct.lastRun = bjNow(now);
+    await putAccount(env, acct);
+    return { ...base, state: acct.lastState, msg: acct.lastMsg };
+  }
+
+  // 1) 自定义接口优先（填了才走）
+  if (acct.checkinUrl) {
+    try {
+      const r = await claimCustom(acct);
+      acct.lastRun = bjNow(now);
+      if (r && r.state === 'checked') {
+        acct.lastOkDate = today;
+        acct.lastState = 'checked';
+        acct.lastMsg = r.msg;
+        acct.totalSigned = Number(acct.totalSigned || 0) + 1;
+      } else if (r && r.state === 'already') {
+        acct.lastOkDate = today;
+        acct.lastState = 'already';
+        acct.lastMsg = r.msg;
+      } else {
+        acct.lastState = r && r.dead ? 'token_dead' : 'error';
+        acct.lastMsg = r ? r.msg : '自定义接口无响应';
+      }
+      await putAccount(env, acct);
+      return { ...base, state: acct.lastState, msg: acct.lastMsg };
+    } catch (e) {
+      acct.lastRun = bjNow(now);
+      acct.lastState = 'error';
+      acct.lastMsg = '自定义接口异常：' + e.message;
+      await putAccount(env, acct);
+      return { ...base, state: 'error', msg: acct.lastMsg };
+    }
+  }
+
+  // 2) 默认：Cookie 保活签到（登录即到账，不碰风控写接口）
+  try {
+    const p = await probe(acct.cookie);
+    if (!p.ok) {
+      acct.lastState = p.dead ? 'token_dead' : 'error';
+      acct.lastMsg = p.msg;
+      acct.lastRun = bjNow(now);
+      await putAccount(env, acct);
+      return { ...base, state: acct.lastState, msg: acct.lastMsg };
+    }
+    const v = await visitChat(acct.cookie);
+    if (!v.ok) {
+      acct.lastState = v.dead ? 'token_dead' : 'error';
+      acct.lastMsg = v.dead ? 'Cookie 已失效' : ('访问失败 HTTP ' + v.status);
+      acct.lastRun = bjNow(now);
+      await putAccount(env, acct);
+      return { ...base, state: acct.lastState, msg: acct.lastMsg };
+    }
+    acct.lastOkDate = today;
+    acct.lastRun = bjNow(now);
+    acct.lastState = 'checked';
+    acct.lastMsg = '已完成今日登录访问，积分自动到账（请在豆包 App 核对）';
+    acct.totalSigned = Number(acct.totalSigned || 0) + 1;
+    await putAccount(env, acct);
+    return { ...base, state: 'checked', msg: acct.lastMsg };
+  } catch (e) {
+    acct.lastState = 'error';
+    acct.lastMsg = e.message;
+    acct.lastRun = bjNow(now);
+    await putAccount(env, acct);
+    return { ...base, state: 'error', msg: acct.lastMsg };
+  }
+}
+
+/* -------------------- 管理接口 -------------------- */
+async function handleSave(request, env) {
+  const body = await readBody(request);
+  let cookie = String(body.cookie ?? '').trim().replace(/^Bearer\s+/i, '');
+  // 兼容从 curl 里粘贴的 "-b '...'" 或 "Cookie: ..."
+  const m = cookie.match(/(?:^|\s)(?:-b\s+|Cookie:\s*)(['"]?)([^'"]+)\1/i);
+  if (m && m[2]) cookie = m[2].trim();
+  if (!cookie) return json({ error: '请粘贴豆包 Cookie（需含 sessionid 或 sessionid_ss）' }, 400);
+  if (!/sessionid(_ss)?=/.test(cookie)) return json({ error: 'Cookie 里没找到 sessionid / sessionid_ss，请复制完整 Cookie' }, 400);
+
+  const checkinUrl = String(body.checkinUrl ?? '').trim();
+  if (checkinUrl && !/^https?:\/\//i.test(checkinUrl)) return json({ error: '自定义签到接口要以 http:// 或 https:// 开头' }, 400);
+  const extraHeaders = String(body.extraHeaders ?? '').trim();
+  if (extraHeaders && !parseExtraHeaders(extraHeaders)) return json({ error: '附加请求头不是合法 JSON' }, 400);
+
+  const id = randomId(9);
+  const label = String(body.label ?? '').trim().slice(0, 40) || ('豆包-' + id.slice(0, 4));
+  const acct = {
+    id, label, cookie,
+    checkinUrl,
+    checkinMethod: String(body.checkinMethod || 'POST').toUpperCase(),
+    checkinBody: String(body.checkinBody || '{}'),
+    extraHeaders,
+    createdAt: Date.now(),
+    lastState: '', lastMsg: '已保存，可签到', lastRun: null, lastOkDate: null,
+    totalSigned: 0,
+  };
+  await putAccount(env, acct);
+  await saveIndex(env, [...(await listAccounts(env)).filter((x) => x.id !== id), { id, label }]);
+  return json({ status: 'ok', label, mode: checkinUrl ? 'custom' : 'keepalive' });
+}
+async function handleList(request, env) {
+  const list = await listAccounts(env);
+  const out = [];
+  const today = bjDay();
+  for (const meta of list) {
+    const a = await getAccount(env, meta.id);
+    if (!a) continue;
+    out.push({
+      id: a.id, label: a.label,
+      lastState: a.lastState, lastMsg: a.lastMsg,
+      lastRun: a.lastRun || null,
+      lastOkDate: a.lastOkDate ?? null,
+      totalSigned: a.totalSigned ?? 0,
+      mode: a.checkinUrl ? 'custom' : 'keepalive',
+      today,
+      signedToday: a.lastOkDate === today,
+      ranToday: a.lastRun ? a.lastRun.slice(0, 10) === today : false,
+      // cookie / 自定义接口详情永不下发
+    });
+  }
+  return json({ count: out.length, today, accounts: out });
+}
+async function handleRemove(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  if (!id) return json({ error: '缺少 id' }, 400);
+  await env.DOUBAO_KV.delete(acctKey(id));
+  await saveIndex(env, (await listAccounts(env)).filter((x) => x.id !== id));
+  return json({ ok: true, removed: id });
+}
+async function handleRename(request, env) {
+  const body = await readBody(request);
+  const id = String(body.id ?? '').trim();
+  const label = String(body.label ?? '').trim().slice(0, 40);
+  if (!id || !label) return json({ error: '缺少 id 或备注' }, 400);
+  const acct = await getAccount(env, id);
+  if (!acct) return json({ error: '账号不存在' }, 404);
+  acct.label = label;
+  await putAccount(env, acct);
+  await saveIndex(env, (await listAccounts(env)).map((x) => (x.id === id ? { ...x, label } : x)));
+  return json({ ok: true, id, label });
+}
+async function handleRun(request, env, force) {
+  const list = await listAccounts(env);
+  const results = [];
+  for (const meta of list) {
+    const a = await getAccount(env, meta.id);
+    if (!a) continue;
+    try { results.push(await signinOne(env, a, { force })); }
+    catch (e) { results.push({ id: a.id, label: a.label, state: 'error', msg: e.message }); }
+  }
+  return json({
+    at: bjNow(),
+    accounts: results.length,
+    checked: results.filter((r) => r.state === 'checked').length,
+    already: results.filter((r) => ['already', 'skipped'].includes(r.state)).length,
+    failed: results.filter((r) => ['error', 'token_dead'].includes(r.state)).length,
+    results,
+  });
+}
+
+const __mod = {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const method = request.method.toUpperCase();
+    try {
+      if (!path.startsWith('/api/')) return json({ error: 'not found' }, 404);
+      const a = requireAdmin(request, env);
+      if (!a.ok) return a.res;
+      if ((path === '/api/add' || path === '/api/import') && method === 'POST') return handleSave(request, env);
+      if (path === '/api/list' && method === 'GET') return handleList(request, env);
+      if (path === '/api/remove' && method === 'POST') return handleRemove(request, env);
+      if (path === '/api/rename' && method === 'POST') return handleRename(request, env);
+      if (path === '/api/run' && method === 'POST') return handleRun(request, env, url.searchParams.get('force') === '1');
+      return json({ error: 'not found' }, 404);
+    } catch (e) {
+      return json({ error: e.message || String(e) }, 500);
+    }
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      const list = await listAccounts(env);
+      for (const meta of list) {
+        const acct = await getAccount(env, meta.id);
+        if (!acct) continue;
+        try { await signinOne(env, acct, { force: false }); } catch { /* 单账号失败不影响其他 */ }
+      }
+    })());
+  },
+};
+
+return { fetch: __mod.fetch, scheduled: __mod.scheduled };
+})();
+
+/* ================================================================== */
+/* 模块七：外壳 —— 绑定适配 / 路由分发 / 控制台 */
 /* ================================================================== */
 
 /* ------------------------------------------------------------------ */
@@ -3784,6 +4210,15 @@ function hwEnv(env) {
   };
 }
 
+function doubaoEnv(env) {
+  return {
+    DOUBAO_KV: kvFor(env, 'doubao:'),
+    DOUBAO_MASTER_KEY: env.MASTER_KEY,
+    ADMIN_TOKEN: env.ADMIN_TOKEN,
+    CRON_SECRET: env.CRON_SECRET,
+  };
+}
+
 /* ---------------- 通用响应与鉴权 ---------------- */
 
 function json(data, status = 200) {
@@ -3857,6 +4292,7 @@ async function runAll(env, origin, force) {
     ['mc', MobileClaw, mcEnv(env)],
     ['mm', MiniMax, mmEnv(env)],
     ['hw', Huawei, hwEnv(env)],
+    ['doubao', Doubao, doubaoEnv(env)],
   ]) {
     try {
       out[key] = await runPlatform(mod, e, origin, force);
@@ -4201,7 +4637,7 @@ async function sendQQ(cfg, text) {
 }
 
 /* ---- 汇总文本 ---- */
-const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', mc: 'MobileClaw', mm: 'MiniMax', hw: '华为码道' };
+const PLATFORM_LABEL = { trae: 'Trae', wb: 'WorkBuddy', mc: 'MobileClaw', mm: 'MiniMax', hw: '华为码道', doubao: '豆包' };
 
 function tally(d) {
   const rs = Array.isArray(d?.results) ? d.results : [];
@@ -4220,7 +4656,7 @@ function formatReport(result) {
   lines.push('📋 签到完成 · ' + (at ? at.slice(5, 16) : ''));
 
   let anyBad = false;
-  for (const key of ['trae', 'wb', 'mc', 'mm', 'hw']) {
+  for (const key of ['trae', 'wb', 'mc', 'mm', 'hw', 'doubao']) {
     const d = result[key];
     const name = PLATFORM_LABEL[key];
     if (!d) continue;
@@ -4272,14 +4708,14 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-12-01';
+const BUILD = '2026-12-04';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>签到控制台 · 5 平台</title>
+<title>签到控制台 · 6 平台</title>
 <style>
   :root{
     --bg:#eef1f5;--glow-a:rgba(16,160,110,.11);--glow-b:rgba(56,110,220,.09);--grid:rgba(15,23,42,.035);
@@ -4576,6 +5012,7 @@ const PAGE = `<!DOCTYPE html>
       <button class="tab" data-tab="mc">MobileClaw <b id="cntMc">0</b></button>
       <button class="tab" data-tab="mm">MiniMax <b id="cntMm">0</b></button>
       <button class="tab" data-tab="hw">华为码道 <b id="cntHw">0</b></button>
+      <button class="tab" data-tab="doubao">豆包 <b id="cntDoubao">0</b></button>
     </nav>
 
     <section class="panel" id="panel-trae">
@@ -4726,13 +5163,54 @@ const PAGE = `<!DOCTYPE html>
         </div>
       </div>
     </section>
+
+    <section class="panel" id="panel-doubao" hidden>
+      <div class="grid">
+        <div class="col">
+          <div class="card actions">
+            <button class="pri" data-run="doubao">立即签到</button>
+            <button data-refresh="doubao">刷新</button>
+            <div class="err" id="err-doubao"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>豆包账号</h2><span class="meta" id="lastRun-doubao">—</span></div>
+            <div class="list" id="list-doubao"><div class="empty">加载中…</div></div>
+          </div>
+        </div>
+        <div class="col">
+          <div class="card">
+            <div class="card-head"><h2>粘贴 Cookie · 豆包</h2></div>
+            <input id="dbLabel" placeholder="备注（可选）">
+            <textarea id="dbCookie" class="pass-input" rows="4" style="margin-top:8px" placeholder="粘贴 www.doubao.com 的完整 Cookie（需含 sessionid 或 sessionid_ss）"></textarea>
+            <div class="row" style="margin-top:8px">
+              <button class="pri" id="dbAdd">添加账号</button>
+            </div>
+            <div class="err" id="dbAddErr"></div>
+            <div class="hint" id="dbAuthStatus">豆包按「每日首次登录即发积分」计。默认模式每天用 Cookie 访问一次豆包即算完成，不碰需要风控签名的活动接口，稳妥不作废额度。</div>
+            <div class="hint">获取 Cookie：电脑浏览器登录 <code>www.doubao.com</code> → F12 → Network → 点任意请求 → Request Headers 里复制整条 <code>Cookie:</code> 的值粘到上面。Cookie 加密存你自己的 KV，永不下发。</div>
+            <details style="margin-top:10px">
+              <summary class="hint" style="cursor:pointer">高级：自定义抓包签到接口（一般不用）</summary>
+              <div class="hint" style="margin-top:8px">仅当你抓包确认某接口用服务端请求就能返回「签到成功 / code=0」时再填。活动页 landing/checkin 需官方 SDK 签名，服务端直调会返回 710010702 并吃掉当天额度——遇到该提示请删掉这里的填写、用默认保活模式。</div>
+              <input id="dbUrl" style="margin-top:8px" placeholder="签到接口完整地址（https://…）">
+              <div class="row" style="margin-top:8px">
+                <select id="dbMethod" class="hint" style="padding:8px 10px;border-radius:9px;border:1px solid var(--line-2);background:var(--surface);color:var(--txt)">
+                  <option>POST</option><option>GET</option>
+                </select>
+              </div>
+              <input id="dbBody" style="margin-top:8px" placeholder="请求体 JSON（默认 {}）" value='{}'>
+              <textarea id="dbHeaders" class="pass-input" rows="2" style="margin-top:8px" placeholder='附加请求头 JSON，如 {"x-csrf-token":"..."}'></textarea>
+            </details>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 
 </div>
 <script>
 var $ = function(s){ return document.querySelector(s); };
 var PWD_KEY = 'signin-admin-pwd';
-var state = { tok:'', tab:'trae', data:{ trae:null, wb:null, mc:null, mm:null, hw:null } };
+var state = { tok:'', tab:'trae', data:{ trae:null, wb:null, mc:null, mm:null, hw:null, doubao:null } };
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];
@@ -4817,6 +5295,17 @@ function msgHw(a){
   if(a.lastState==='token_dead' || a.lastState==='error' || a.lastState==='wait') return a.lastMsg || '';
   return '';
 }
+function tagDoubao(a){
+  if(a.signedToday) return '<span class="tag t-ok">已签</span>';
+  if(a.lastState==='token_dead') return '<span class="tag t-bad">Cookie失效</span>';
+  if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">签到失败</span>';
+  return '<span class="tag t-idle">今日未签</span>';
+}
+function msgDoubao(a){
+  if(a.signedToday) return a.lastState==='checked' ? (a.lastMsg||'') : '';
+  if(a.lastState==='token_dead' || a.lastState==='error') return a.lastMsg || '';
+  return '';
+}
 
 function api(path, opts){
   opts = opts || {};
@@ -4866,7 +5355,7 @@ function login(password){
 function logout(msg){
   stopWbQr();
   state.tok = '';
-  state.data = { trae:null, wb:null, mc:null, mm:null, hw:null };
+  state.data = { trae:null, wb:null, mc:null, mm:null, hw:null, doubao:null };
   stopMmPoll();
   localStorage.removeItem(PWD_KEY);
   $('#pwd').value = '';
@@ -4875,8 +5364,9 @@ function logout(msg){
   $('#list-mc').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-mm').innerHTML = '<div class="empty">加载中…</div>';
   $('#list-hw').innerHTML = '<div class="empty">加载中…</div>';
+  $('#list-doubao').innerHTML = '<div class="empty">加载中…</div>';
   $('#statAll').textContent = '—';
-  showErr('trae',''); showErr('wb',''); showErr('mc',''); showErr('mm',''); showErr('hw','');
+  showErr('trae',''); showErr('wb',''); showErr('mc',''); showErr('mm',''); showErr('hw',''); showErr('doubao','');
   setLoginErr(msg || '');
   $('#mainView').hidden = true;
   $('#loginView').hidden = false;
@@ -5018,6 +5508,30 @@ function renderHw(d){
   bindDel();
 }
 
+function renderDoubao(d){
+  var box = $('#list-doubao'), now = Date.now();
+  state.data.doubao = d;
+  $('#lastRun-doubao').textContent = lastRunOf(d.accounts);
+  $('#cntDoubao').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
+  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧粘贴 Cookie 添加</div>'; return; }
+  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>模式</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
+    + d.accounts.map(function(a){
+        var m = msgDoubao(a);
+        var mode = a.mode==='custom' ? '自定义' : '保活';
+        return '<tr>'
+          + '<td class="labcell" data-label="备注">' + labCellHtml('doubao', a.id, a.label) + '</td>'
+          + '<td class="st" data-label="状态">' + tagDoubao(a)
+            + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
+          + '<td class="num" data-label="模式">' + mode + '</td>'
+          + '<td class="num" data-label="累计">' + fmt(a.totalSigned) + '</td>'
+          + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
+          + '<td data-label="操作"><button data-del="doubao|' + esc(a.id) + '">删除</button></td>'
+          + '</tr>';
+      }).join('') + '</tbody></table>'
+    + '<div class="thint">点账号名或右边的铅笔，可以改备注</div>';
+  bindDel();
+}
+
 /* 备注单元格：名字 + 常驻铅笔，点哪个都能就地改名；extra 用来插版本小标 */
 function labCellHtml(p, id, label, extra){
   var k = 'data-rename="' + p + '|' + esc(id) + '" data-name="' + esc(label) + '"';
@@ -5082,7 +5596,7 @@ function bindDel(){
 }
 
 function renderStat(){
-  var loaded = ['trae','wb','mc','mm','hw'].filter(function(k){ return state.data[k]; });
+  var loaded = ['trae','wb','mc','mm','hw','doubao'].filter(function(k){ return state.data[k]; });
   if(!loaded.length){ $('#statAll').textContent = '—'; return; }
   var all = [];
   loaded.forEach(function(k){ all = all.concat(state.data[k].accounts || []); });
@@ -5093,11 +5607,11 @@ function renderStat(){
 /* ---------------- 加载与签到 ---------------- */
 
 var API_URL = {
-  list:  { trae:'/trae/api/list', wb:'/wb/api/list', mc:'/mc/api/list', mm:'/mm/api/list', hw:'/hw/api/list' },
-  run:   { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1', mc:'/mc/api/run?force=1', mm:'/mm/api/run?force=1', hw:'/hw/api/run?force=1' },
-  rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename', mc:'/mc/api/rename', mm:'/mm/api/rename', hw:'/hw/api/rename' },
-  remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove', mc:'/mc/api/remove', mm:'/mm/api/remove', hw:'/hw/api/remove' },
-  name:  { trae:'Trae', wb:'WorkBuddy', mc:'MobileClaw', mm:'MiniMax', hw:'华为码道' }
+  list:  { trae:'/trae/api/list', wb:'/wb/api/list', mc:'/mc/api/list', mm:'/mm/api/list', hw:'/hw/api/list', doubao:'/doubao/api/list' },
+  run:   { trae:'/trae/api/run?force=1', wb:'/wb/api/run?force=1', mc:'/mc/api/run?force=1', mm:'/mm/api/run?force=1', hw:'/hw/api/run?force=1', doubao:'/doubao/api/run?force=1' },
+  rename:{ trae:'/trae/api/rename', wb:'/wb/api/rename', mc:'/mc/api/rename', mm:'/mm/api/rename', hw:'/hw/api/rename', doubao:'/doubao/api/rename' },
+  remove:{ trae:'/trae/api/accounts/remove', wb:'/wb/api/remove', mc:'/mc/api/remove', mm:'/mm/api/remove', hw:'/hw/api/remove', doubao:'/doubao/api/remove' },
+  name:  { trae:'Trae', wb:'WorkBuddy', mc:'MobileClaw', mm:'MiniMax', hw:'华为码道', doubao:'豆包' }
 };
 
 function load(p){
@@ -5107,14 +5621,15 @@ function load(p){
       else if(p === 'wb') renderWb(d);
       else if(p === 'mc') renderMc(d);
       else if(p === 'mm') renderMm(d);
-      else renderHw(d);
+      else if(p === 'hw') renderHw(d);
+      else renderDoubao(d);
       renderStat();
     })
     .catch(function(e){ showErr(p, e); renderStat(); });
 }
 
 function loadAll(){
-  return Promise.all([load('trae'), load('wb'), load('mc'), load('mm'), load('hw')]);
+  return Promise.all([load('trae'), load('wb'), load('mc'), load('mm'), load('hw'), load('doubao')]);
 }
 
 function runOne(p){
@@ -5136,11 +5651,11 @@ function runOne(p){
 function runAll(){
   var btn = $('#runAll');
   btn.disabled = true; btn.textContent = '签到中…';
-  showErr('trae',''); showErr('wb',''); showErr('mm',''); showErr('hw','');
+  showErr('trae',''); showErr('wb',''); showErr('mm',''); showErr('hw',''); showErr('doubao','');
   api('/api/run-all?force=1', { method:'POST', body:'{}' })
     .then(function(d){
       var lines = [];
-      ['trae','wb','mc','mm','hw'].forEach(function(k){
+      ['trae','wb','mc','mm','hw','doubao'].forEach(function(k){
         var r = d[k] || {};
         if(r.error){ lines.push(API_URL.name[k] + ': ' + r.error); return; }
         (r.results || []).forEach(function(x){
@@ -5163,7 +5678,7 @@ document.querySelectorAll('.tab').forEach(function(t){
     var p = t.dataset.tab;
     state.tab = p;
     document.querySelectorAll('.tab').forEach(function(x){ x.classList.toggle('on', x === t); });
-    ['trae','wb','mc','mm','hw'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
+    ['trae','wb','mc','mm','hw','doubao'].forEach(function(k){ $('#panel-' + k).hidden = p !== k; });
   };
 });
 
@@ -5472,6 +5987,32 @@ $('#hwCallbackUrl').addEventListener('paste', function(){
   setTimeout(function(){ if($('#hwCallbackUrl').value.trim()) claimHw(); }, 0);
 });
 
+/* ---------------- 豆包 · 粘贴 Cookie ---------------- */
+function addDoubao(){
+  var btn = $('#dbAdd'), old = btn.textContent;
+  var cookie = String($('#dbCookie').value || '').trim();
+  if(!cookie){ $('#dbAddErr').textContent = '请先粘贴豆包 Cookie'; return; }
+  btn.disabled = true; btn.textContent = '保存中…';
+  $('#dbAddErr').textContent = '';
+  var payload = {
+    label: $('#dbLabel').value,
+    cookie: cookie,
+    checkinUrl: $('#dbUrl').value,
+    checkinMethod: $('#dbMethod').value,
+    checkinBody: $('#dbBody').value,
+    extraHeaders: $('#dbHeaders').value
+  };
+  api('/doubao/api/add', { method:'POST', body: JSON.stringify(payload) })
+    .then(function(d){
+      $('#dbCookie').value = '';
+      $('#dbAuthStatus').textContent = '已保存为「' + d.label + '」' + (d.mode==='custom' ? '（自定义接口模式）' : '（保活模式）') + '，可以签到了。';
+      load('doubao');
+    })
+    .catch(function(e){ $('#dbAddErr').textContent = String(e.message || e); })
+    .then(function(){ btn.disabled = false; btn.textContent = old; });
+}
+if($('#dbAdd')) $('#dbAdd').onclick = addDoubao;
+
 /* ---------------- 事件绑定 ---------------- */
 
 $('#loginbtn').onclick = function(){ login($('#pwd').value); };
@@ -5775,13 +6316,14 @@ export default {
           mc: { results: [{ label: '示例号', state: 'checked', msg: '签到成功 +1000000 Token' }] },
           mm: { results: [{ label: '示例号', state: 'checked', msg: '签到成功 +400 积分' }] },
           hw: { results: [{ label: '示例号', state: 'checked', msg: '签到成功 +1000 积分' }] },
+          doubao: { results: [{ label: '示例号', state: 'checked', msg: '已完成今日登录访问，积分自动到账' }] },
         };
         const r = await notifyRun(env, demo);
         return json({ ...r, channels: Object.keys(ch) });
       }
 
       // 平台命名空间：/trae/api/* → 模块内的 /api/*
-      if (['/trae', '/wb', '/mc', '/mm', '/hw'].includes(path)) return Response.redirect(url.origin + '/', 302);
+      if (['/trae', '/wb', '/mc', '/mm', '/hw', '/doubao'].includes(path)) return Response.redirect(url.origin + '/', 302);
       if (path.startsWith('/trae/')) {
         return await Trae.fetch(repath(request, path.slice(5) || '/'), traeEnv(env), ctx);
       }
@@ -5797,6 +6339,9 @@ export default {
       if (path.startsWith('/hw/')) {
         return await Huawei.fetch(repath(request, path.slice(3) || '/'), hwEnv(env), ctx);
       }
+      if (path.startsWith('/doubao/')) {
+        return await Doubao.fetch(repath(request, path.slice(8) || '/'), doubaoEnv(env), ctx);
+      }
 
       return json({ error: 'not found' }, 404);
     } catch (e) {
@@ -5804,7 +6349,7 @@ export default {
     }
   },
 
-  /** Cloudflare Cron Trigger：五个平台依次签到，互不影响 */
+  /** Cloudflare Cron Trigger：六个平台依次签到，互不影响 */
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
@@ -5816,6 +6361,7 @@ export default {
           [MobileClaw, mcEnv(env)],
           [MiniMax, mmEnv(env)],
           [Huawei, hwEnv(env)],
+          [Doubao, doubaoEnv(env)],
         ]) {
           try {
             await mod.scheduled({}, e, sink);
