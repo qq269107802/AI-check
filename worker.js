@@ -1444,7 +1444,7 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled, __internal };
 
 
 /* ================================================================== */
-/* 模块二：WorkBuddy —— 扫码授权 / 令牌续期 / 签到 */
+/* 模块二：WorkBuddy —— 扫码授权 / 令牌续期 / 签到 / 遛猫领积分 */
 /* ================================================================== */
 
 const WorkBuddy = (() => {
@@ -1574,11 +1574,11 @@ async function putAccount(env, acct) {
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(path, { method = 'POST', headers = {}, body = '{}', timeout = 20000 } = {}) {
+async function wbFetch(path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, base = API } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const res = await fetch(API + path, {
+    const res = await fetch(base + path, {
       method,
       headers: {
         'Content-Type': 'application/json',
@@ -1742,6 +1742,82 @@ async function doCheckin(at) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 遛猫（派猫猫旅行）                                                    */
+/* 域名是 www.workbuddy.cn（与签到接口不同），路径不带 /v2 前缀。         */
+/* 地点 1-4 收益完全相同（随机 1-4 小时、5-10 积分），缺省随机派。        */
+/* 闭环：先查状态 → arrived 就领 → 回到 idle 且未达每日上限就再派出去。   */
+/* ------------------------------------------------------------------ */
+
+const TRAVEL_API = 'https://www.workbuddy.cn';
+
+async function travelStatus(at) {
+  const { status, json } = await wbFetch('/activity/growth/buddy/travel/status', {
+    method: 'GET',
+    headers: authHeader(at),
+    base: TRAVEL_API,
+  });
+  if (json?.code !== 0 || !json?.data) {
+    throw new Error(`旅行状态查询失败 code=${json?.code} ${json?.msg ?? ''} (HTTP ${status})`);
+  }
+  return json.data;
+}
+
+async function travelClaim(at) {
+  const { status, json } = await wbFetch('/activity/growth/buddy/travel/claim', {
+    headers: authHeader(at),
+    base: TRAVEL_API,
+  });
+  if (json?.code !== 0) {
+    throw new Error(`领取旅行积分失败 code=${json?.code} ${json?.msg ?? ''} (HTTP ${status})`);
+  }
+  const d = json.data ?? {};
+  return { credit: Number(d.credit ?? d.reward_credit ?? 0) || 0 };
+}
+
+async function travelDepart(at, locationId) {
+  const loc = Number(locationId) >= 1 && Number(locationId) <= 4 ? Number(locationId) : (1 + Math.floor(Math.random() * 4));
+  const { status, json } = await wbFetch('/activity/growth/buddy/travel/depart', {
+    headers: authHeader(at),
+    body: JSON.stringify({ location_id: loc }),
+    base: TRAVEL_API,
+  });
+  if (json?.code !== 0) {
+    throw new Error(`派遣失败 code=${json?.code} ${json?.msg ?? ''} (HTTP ${status})`);
+  }
+  return { location: loc };
+}
+
+/** 一次完整的遛猫闭环：领到期的 → 派新一轮。任何失败都只抛给上层记录，不致命 */
+async function runTravel(at) {
+  let msg = '';
+  let credit = 0;
+
+  let st = await travelStatus(at);
+
+  // 1. 上一轮已到达 → 先领积分
+  if (st.state === 'arrived') {
+    const c = await travelClaim(at);
+    credit += c.credit;
+    msg += (msg ? '；' : '') + ('旅行归来' + (c.credit ? ` +${c.credit} 积分` : ''));
+    try { st = await travelStatus(at); } catch { /* 领完再查失败不影响后面判断 */ }
+  }
+
+  // 2. 空闲且未达每日上限 → 派出去（地点随机，收益相同）
+  if (st.state === 'idle') {
+    if (st.daily_limit_reached) {
+      msg += (msg ? '；' : '') + '今日派遣次数已用完';
+    } else {
+      const dep = await travelDepart(at);
+      msg += (msg ? '；' : '') + '已派猫猫出门旅行（1-4 小时后回来）';
+    }
+  } else if (st.state === 'traveling') {
+    msg += (msg ? '；' : '') + '猫猫旅行中，到达后下次运行自动领取';
+  }
+
+  return { msg, credit };
+}
+
+/* ------------------------------------------------------------------ */
 /* 单个账号的完整签到流程                                               */
 /* ------------------------------------------------------------------ */
 
@@ -1749,8 +1825,8 @@ async function signinOne(env, acct, { force = false } = {}) {
   const now = Date.now();
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10); // 按北京时间算日期
 
-  // 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
-  if (!force && acct.lastOkDate === today && acct.lastState !== 'error') {
+  // 今天签到和遛猫都完成过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
+  if (!force && acct.lastOkDate === today && acct.lastTravelDate === today && acct.lastState !== 'error') {
     return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
   }
 
@@ -1796,6 +1872,22 @@ async function signinOne(env, acct, { force = false } = {}) {
     /* 状态查询失败不影响主流程 */
   }
 
+  // 遛猫（派猫猫旅行）：闭环跑一次，失败只记录，不影响签到结论
+  let travelMsg = '';
+  let travelCredit = 0;
+  try {
+    const t = await runTravel(tokens.accessToken);
+    travelMsg = t.msg;
+    travelCredit = t.credit;
+    acct.lastTravelState = 'ok';
+    acct.lastTravelDate = today;
+  } catch (e) {
+    travelMsg = '遛猫失败：' + e.message;
+    acct.lastTravelState = 'error';
+    acct.lastTravelMsg = travelMsg;
+    // 注意：lastTravelDate 不写，下次运行还会再试
+  }
+
   acct.lastRun = now;
   acct.streak = streak;
   acct.total = total;
@@ -1813,6 +1905,11 @@ async function signinOne(env, acct, { force = false } = {}) {
     }
   }
 
+  // 遛猫结果拼进状态文字（不改变签到状态本身）
+  acct.lastTravelMsg = travelMsg;
+  if (travelMsg) acct.lastMsg += ' · ' + travelMsg;
+  if (travelCredit > 0) acct.travelCredit = (acct.travelCredit ?? 0) + travelCredit;
+
   await putAccount(env, acct);
   return {
     id: acct.id,
@@ -1821,6 +1918,8 @@ async function signinOne(env, acct, { force = false } = {}) {
     msg: acct.lastMsg,
     streak,
     total,
+    travel: travelMsg || null,
+    travelCredit: travelCredit || null,
   };
 }
 
@@ -1913,6 +2012,9 @@ async function handleList(request, env) {
       streak: a.streak ?? null,
       total: a.total ?? null,
       totalSigned: a.totalSigned ?? 0,
+      lastTravelDate: a.lastTravelDate ?? null,
+      lastTravelMsg: a.lastTravelMsg ?? null,
+      travelCredit: a.travelCredit ?? 0,
       // 永远不返回令牌，连指纹都不给
     });
   }
@@ -2283,7 +2385,13 @@ async function mcFetch(path, { method = 'POST', body, token, timeout = 20000 } =
   try { data = JSON.parse(text); } catch { throw new Error('返回非 JSON'); }
   if (data && data.success === false) {
     const known = WELFARE_ERRORS[data.code];
-    throw Object.assign(new Error(known || ('上游拒绝：' + (data.code || '未知错误'))), { ineligible: !!known });
+    const detail = [data.message, data.msg, data.errorMsg].find((x) => typeof x === 'string' && x.trim());
+    const base = known || ('上游拒绝：' + (data.code || '未知错误'));
+    throw Object.assign(new Error(base + (detail ? ' · ' + detail.trim() : '')), {
+      ineligible: !!known,
+      rawCode: String(data.code ?? ''),
+      rawBody: text.slice(0, 500),
+    });
   }
   return data;
 }
@@ -2338,7 +2446,12 @@ async function signinOne(env, acct, { force = false } = {}) {
     return { ...base, state: 'token_dead', msg: acct.lastMsg };
   }
   try {
-    const status = await mcFetch('/token-welfare/status', { body: { activityCodes: [DAILY_SIGN_IN] }, token: acct.accessToken });
+    let status;
+    try {
+      status = await mcFetch('/token-welfare/status', { body: { activityCodes: [DAILY_SIGN_IN] }, token: acct.accessToken });
+    } catch (e) {
+      throw Object.assign(new Error('【查状态】' + e.message), { dead: e.dead, ineligible: e.ineligible, rawCode: e.rawCode, rawBody: e.rawBody });
+    }
     if (outcomeOf(status).outcome === 'done') {
       acct.lastOkDate = today;
       acct.lastState = 'already';
@@ -2347,7 +2460,12 @@ async function signinOne(env, acct, { force = false } = {}) {
       await putAccount(env, acct);
       return { ...base, state: 'already', msg: '今日已领取' };
     }
-    const claim = await mcFetch('/token-welfare/claim', { body: { activityCode: DAILY_SIGN_IN }, token: acct.accessToken });
+    let claim;
+    try {
+      claim = await mcFetch('/token-welfare/claim', { body: { activityCode: DAILY_SIGN_IN }, token: acct.accessToken });
+    } catch (e) {
+      throw Object.assign(new Error('【领取】' + e.message), { dead: e.dead, ineligible: e.ineligible, rawCode: e.rawCode, rawBody: e.rawBody });
+    }
     const got = outcomeOf(claim);
     acct.lastOkDate = today;
     acct.lastRun = bjNow(now);
@@ -2360,7 +2478,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     return { ...base, state: 'checked', msg: acct.lastMsg, credit: acct.lastCredit };
   } catch (e) {
     acct.lastState = e.dead ? 'token_dead' : (e.ineligible ? 'ineligible' : 'error');
-    acct.lastMsg = e.message;
+    acct.lastMsg = e.message + (e.rawBody ? ' ｜ 原始返回: ' + e.rawBody.slice(0, 160) : '');
     acct.lastRun = bjNow(now);
     await putAccount(env, acct);
     return { ...base, state: acct.lastState, msg: e.message };
