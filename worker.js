@@ -2731,6 +2731,12 @@ const dec = new TextDecoder();
 
 const ACCOUNT_BASE = 'https://account.minimax.cn';
 const SIGNIN_BASE = 'https://agent.minimax.cn/minimax-cloud/api/v1/signin';
+const API_ORIGIN = 'https://agent.minimax.cn';
+/* 2026-11-26 起网关强制校验请求签名；2026-12-17 起按 UA 判「真客户端」。
+ * 盐值与桌面 UA 来自官方客户端 bundle（mavis-chat），照抄，换版需同步更新。 */
+const SIGN_SALT = 'I*7Cf%WZ#S&%1RlZJ&C2';
+const DESKTOP_UA = 'MiniMaxAgent Mozilla/5.0 (Windows NT 10.0; Win64; x64) ' +
+  'AppleWebKit/537.36 (KHTML, like Gecko) MiniMax/3.1.27 Chrome/148.0.7778.280 Safari/537.36';
 const OAUTH_FORM = { client_id: 'mcode-public', scope: 'agent.default', audience: 'agent-backend' };
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const INDEX_KEY = 'index:accounts';
@@ -2764,6 +2770,63 @@ function randomHex(bytes = 16) {
   let s = '';
   for (const x of b) s += x.toString(16).padStart(2, '0');
   return s;
+}
+/* 纯 JS MD5：Workers 的 Web Crypto 不支持 MD5，签名又必须用 MD5，故内联实现。
+ * 返回 32 位小写十六进制。已用标准向量 + 真实盐值签名交叉验证通过。 */
+function md5(msg) {
+  function utf8ToBytes(str) {
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      let c = str.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) { out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f)); }
+      else if (c < 0xd800 || c >= 0xe000) { out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)); }
+      else { i++; c = 0x10000 + (((c & 0x3ff) << 10) | (str.charCodeAt(i) & 0x3ff));
+        out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f)); }
+    }
+    return out;
+  }
+  const bytes = utf8ToBytes(String(msg));
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  const lo = bitLen >>> 0, hi = Math.floor(bitLen / 0x100000000) >>> 0;
+  bytes.push(lo & 0xff, (lo >> 8) & 0xff, (lo >> 16) & 0xff, (lo >> 24) & 0xff,
+             hi & 0xff, (hi >> 8) & 0xff, (hi >> 16) & 0xff, (hi >> 24) & 0xff);
+  const S = [7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+             5,9,14,20, 5,9,14,20, 5,9,14,20, 5,9,14,20,
+             4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+             6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21];
+  const K = [];
+  for (let i = 0; i < 64; i++) K.push(Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const rotl = (x, n) => ((x << n) | (x >>> (32 - n))) >>> 0;
+  const F = (b,c,d) => (b & c) | (~b & d), G = (b,c,d) => (b & d) | (c & ~d);
+  const H = (b,c,d) => (b ^ c ^ d), I = (b,c,d) => c ^ (b | ~d);
+  for (let off = 0; off < bytes.length; off += 64) {
+    const M = [];
+    for (let i = 0; i < 16; i++) { const j = off + i * 4;
+      M.push((bytes[j] | (bytes[j+1] << 8) | (bytes[j+2] << 16) | (bytes[j+3] << 24)) >>> 0); }
+    let A = a0, B = b0, C = c0, D = d0;
+    for (let i = 0; i < 64; i++) {
+      let f, g;
+      if (i < 16) { f = F(B,C,D); g = i; }
+      else if (i < 32) { f = G(B,C,D); g = (5*i + 1) % 16; }
+      else if (i < 48) { f = H(B,C,D); g = (3*i + 5) % 16; }
+      else { f = I(B,C,D); g = (7*i) % 16; }
+      f = (f + A + K[i] + M[g]) >>> 0;
+      A = D; D = C; C = B;
+      B = (B + rotl(f, S[i])) >>> 0;
+    }
+    a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+  }
+  const hex32 = (n) => { let s = ''; for (let i = 0; i < 4; i++) s += ((n >>> (i*8)) & 0xff).toString(16).padStart(2, '0'); return s; };
+  return hex32(a0) + hex32(b0) + hex32(c0) + hex32(d0);
+}
+/* 按客户端算法生成签名头：x-timestamp=unix秒，x-signature=md5(ts+SALT+body)；GET 的 body 为空串 */
+function signHeaders(body = '') {
+  const ts = Math.floor(Date.now() / 1000);
+  return { 'x-timestamp': String(ts), 'x-signature': md5(`${ts}${SIGN_SALT}${body}`) };
 }
 function json(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -2917,30 +2980,99 @@ async function ensureToken(env, acct) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 签到接口                                                            */
+/* 签到接口：签名头 + 真客户端 UA + 跟随跳转保 token                     */
 /* ------------------------------------------------------------------ */
-async function callSignin(token, action) {
-  const url = `${SIGNIN_BASE}/${action}?timezone_id=${encodeURIComponent('Asia/Shanghai')}`;
-  const res = await fetch(url, {
-    method: action === 'claim' ? 'POST' : 'GET',
-    headers: {
+const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308]);
+/* 自己跟跳转：agent.minimax.* 会把 minimax-cloud 请求 307 到别的 host，
+ * fetch 默认跨源跟随会剥掉 Authorization，导致落到服务端变成「无 token 的 401」。
+ * 这里每一跳都重带 token + 签名 + UA，才能看到服务端真正的原因。 */
+async function apiFetch(token, url, { method = 'GET', body = '' } = {}) {
+  let target = url, m = method, payload = body;
+  for (let hop = 0; hop <= 3; hop++) {
+    const raw = m === 'POST' ? String(payload ?? '{}') : '';
+    const headers = {
       authorization: `Bearer ${token}`,
       accept: 'application/json',
-      ...(action === 'claim' ? { 'content-type': 'application/json' } : {}),
-    },
-    ...(action === 'claim' ? { body: '{}' } : {}),
-    signal: AbortSignal.timeout(20000),
-  });
+      'user-agent': DESKTOP_UA,
+      'x-mavis-desktop-channel': 'desktop',
+      ...signHeaders(raw),
+      ...(m === 'POST' ? { 'content-type': 'application/json' } : {}),
+    };
+    const res = await fetch(target, {
+      method: m, headers,
+      ...(m === 'POST' ? { body: raw } : {}),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!REDIRECT_STATUS.has(res.status)) return res;
+    const loc = res.headers.get('location');
+    if (!loc) return res;
+    await res.text().catch(() => {});
+    target = new URL(loc, target).href;
+    if (res.status === 303 && m === 'POST') { m = 'GET'; payload = ''; }
+  }
+  throw new Error('签到接口反复跳转，请稍后重试');
+}
+
+async function callSignin(token, action) {
+  const post = action === 'claim';
+  const url = `${SIGNIN_BASE}/${action}?timezone_id=${encodeURIComponent('Asia/Shanghai')}`;
+  const res = await apiFetch(token, url, { method: post ? 'POST' : 'GET', body: post ? '{}' : '' });
   const text = await res.text();
   if (res.status === 401) throw Object.assign(new Error('令牌无效（401）'), { dead: true });
   if (!res.ok) throw new Error(`签到接口 HTTP ${res.status}：${text.slice(0, 160)}`);
   let body;
   try { body = JSON.parse(text); } catch { throw new Error(`返回非 JSON：${text.slice(0, 160)}`); }
   const base = body.base_resp || {};
-  if (base.code !== undefined && Number(base.code) !== 0) {
-    throw new Error(`code ${base.code}：${base.msg || '上游拒绝'}`);
+  const code = base.status_code !== undefined ? base.status_code : base.code;
+  if (code !== undefined && Number(code) !== 0) {
+    throw new Error(`code ${code}：${base.status_msg || base.msg || '上游拒绝'}`);
   }
   return body.data || {};
+}
+
+/* 读服务端积分账本：真实入账以 credit/details 为准（合成响应不会进账本）。
+ * 该接口响应没有 data 包层，直接是 {details:[...]}/{"data":{"details":[...]}}。 */
+async function callCredits(token) {
+  const url = `${API_ORIGIN}/minimax-cloud/api/v1/credit/details?page=1&page_size=100`;
+  const res = await apiFetch(token, url, { method: 'GET' });
+  const text = await res.text();
+  if (res.status === 401) throw Object.assign(new Error('令牌无效（401）'), { dead: true });
+  if (!res.ok) throw new Error(`账本接口 HTTP ${res.status}：${text.slice(0, 120)}`);
+  let body;
+  try { body = JSON.parse(text); } catch { throw new Error('账本返回非 JSON'); }
+  const base = body.base_resp || {};
+  const code = base.status_code !== undefined ? base.status_code : base.code;
+  if (code !== undefined && Number(code) !== 0) {
+    throw new Error(`账本 code ${code}：${base.status_msg || base.msg || ''}`);
+  }
+  const list = Array.isArray(body.details) ? body.details
+    : (body.data && Array.isArray(body.data.details)) ? body.data.details : [];
+  return list.map((d) => ({
+    creditType: Number(d.credit_type) || 0,
+    granted: Number(d.granted_amount) || 0,
+    grantedAtMs: Number(d.granted_at_ms) || 0,
+    expireAtMs: Number(d.expire_at_ms) || 0,
+  }));
+}
+
+/* 账本里是否存在「今天」由签到(credit_type=2)发放的一笔入账。
+ * granted_at_ms 可能是毫秒或秒，做兼容。 */
+function hasTodayCredit(entries, nowMs) {
+  const today = bjDay(nowMs);
+  const toMs = (v) => (v > 1e12 ? v : v * 1000);
+  return entries.some((e) => {
+    if (e.creditType !== 2 || !e.grantedAtMs || e.granted <= 0) return false;
+    return bjDay(toMs(e.grantedAtMs)) === today;
+  });
+}
+/* 识别合成响应：claim_id 约等于当前毫秒时间戳、expire_at_ms 约等于 now+30天 */
+function looksSynthetic(claim, nowMs) {
+  const cid = Number(claim.claim_id);
+  const exp = Number(claim.expire_at_ms);
+  const cidSynthetic = Number.isFinite(cid) && cid > 1e12 && Math.abs(cid - nowMs) < 10 * 60 * 1000;
+  const expSynthetic = Number.isFinite(exp) && exp > 1e12 && Math.abs(exp - (nowMs + 30 * 86400e3)) < 86400e3;
+  return cidSynthetic || expSynthetic;
 }
 
 function todayOf(data) {
@@ -2988,15 +3120,64 @@ async function signinOne(env, acct, { force = false } = {}) {
     const points = Number(claim.points ?? todayInfo?.points ?? 0) || 0;
     const already = result === 2;
 
+    /* 关键修复：非浏览器 UA 时 claim 会返回「合成响应」——HTTP 200、
+     * claim_result=2，看着像今天已领，积分却不进账本。必须读服务端账本复核，
+     * 只有账本里确实有今天的签到(credit_type=2)入账，才算真成功。 */
+    let ledger = null; // true=账本确认入账 / false=账本无今日入账 / null=账本读取失败
+    let ledgerNote = '';
+    try {
+      ledger = hasTodayCredit(await callCredits(acct.accessToken), now);
+    } catch (e) {
+      ledgerNote = '（账本未读到：' + e.message.slice(0, 40) + '）';
+    }
+    const synthetic = looksSynthetic(claim, now);
+
     acct.dayNo = claim.day_no ?? todayInfo?.day_no ?? acct.dayNo;
-    acct.lastOkDate = today;
     acct.lastRun = bjNow(now);
-    acct.lastState = already || result === 1 ? (already ? 'already' : 'checked') : 'error';
-    acct.lastCredit = already ? 0 : points;
-    acct.totalCredit = Number(acct.totalCredit || 0) + (already ? 0 : points);
-    acct.lastMsg = already ? '今日已领' : result === 1 ? `签到成功 +${points} 积分` : `未知结果（claim_result=${claim.claim_result}）`;
+    let state, msg, credit;
+
+    if (result === 1) {
+      // claim 报本次领取成功
+      if (synthetic) {
+        state = 'error';
+        msg = '签到未到账：检测到合成响应，积分未入账';
+        credit = 0;
+      } else if (ledger === false) {
+        state = 'error';
+        msg = '签到未到账：账本里没有今天的积分记录' + ledgerNote;
+        credit = 0;
+      } else {
+        state = 'checked';
+        msg = `签到成功 +${points} 积分` + (ledger === true ? '（账本已确认）' : ledgerNote);
+        credit = points;
+      }
+    } else if (already) {
+      // claim 报今天已领：用账本区分「真已领」和「合成响应假成功」
+      if (synthetic || ledger === false) {
+        state = 'error';
+        msg = '签到未到账：' + (synthetic ? '检测到合成响应' : '账本里没有今天的积分记录') + ledgerNote;
+        credit = 0;
+      } else {
+        state = 'already';
+        msg = '今日已领' + (ledger === true ? '（账本已确认）' : ledgerNote);
+        credit = 0;
+      }
+    } else {
+      state = 'error';
+      msg = `未知结果（claim_result=${claim.claim_result}）`;
+      credit = 0;
+    }
+
+    // 只有账本确认（或无账本但排除了合成响应）才把今天记为已签，避免误标
+    const realOk = state === 'checked' || (state === 'already' && ledger !== false && !synthetic);
+    acct.lastOkDate = realOk ? today : acct.lastOkDate;
+    acct.lastState = state;
+    acct.lastCredit = credit;
+    acct.totalCredit = Number(acct.totalCredit || 0) + (state === 'checked' ? credit : 0);
+    acct.lastMsg = msg;
+    acct.creditVerified = ledger === true;
     await putAccount(env, acct);
-    return { ...base, state: acct.lastState, msg: acct.lastMsg, credit: acct.lastCredit };
+    return { ...base, state, msg, credit };
   } catch (e) {
     acct.lastState = e.dead ? 'token_dead' : 'error';
     acct.lastMsg = e.message;
